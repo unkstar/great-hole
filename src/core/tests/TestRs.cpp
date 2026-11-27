@@ -502,4 +502,246 @@ TEST(RsCodecTest, Seq24BitWraparoundRecovery) {
   EXPECT_EQ(actual, expected);
 }
 
+TEST(RsCodecTest, InterleavingRecovers12PacketConsecutiveBurst) {
+  // With k=20, overhead=0.35 (m=7) and interleave_depth=3:
+  // A 12-packet consecutive wire blackout (which completely destroys I=1) hits only
+  // 4 shards per lane <= m=7 -> must achieve 100% recovery!
+  gh::FecConfig cfg;
+  cfg.symbol_size = 600;
+  cfg.max_batch = 20;
+  cfg.interleave_depth = 3;
+  cfg.overhead = 0.35f;
+  cfg.max_overhead = 0.35f;
+  cfg.timeout_ms = 20;
+  gh::RsCodec encoder(cfg, true, nullptr, nullptr, nullptr);
+  gh::RsCodec decoder(cfg, false, nullptr, nullptr, nullptr);
+
+  constexpr uint32_t kTotal = 180; // 3 full cycles across 3 lanes after startup stagger
+  std::vector<Bytes> expected;
+  std::vector<gh::Packet> wire, decoded;
+  for (uint32_t i = 0; i < kTotal; ++i) {
+    expected.push_back(MakePayload(400, 1000 + i));
+    encoder.OnPacket(MakePacket(expected.back()), wire);
+  }
+  // Flush remaining open lanes via timeout and drain all repairs
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  DrainRepairs(encoder, wire, 90, 1);
+
+  // Drop 12 consecutive source packets in the middle of steady state (seqs 80..91)
+  uint32_t dropped = 0;
+  for (auto& pkt : wire) {
+    const auto d = pkt.Data();
+    const uint32_t seq = d[0] | (uint32_t(d[1]) << 8) | (uint32_t(d[2]) << 16);
+    const bool repair = (d[3] & gh::fec_wire::kRsRepair) != 0;
+    if (!repair && seq >= 80 && seq < 92) {
+      dropped++;
+      continue;
+    }
+    decoder.OnPacket(std::move(pkt), decoded);
+  }
+  EXPECT_EQ(dropped, 12u);
+  ASSERT_EQ(decoded.size(), expected.size());
+  std::vector<Bytes> actual;
+  for (const auto& pkt : decoded) {
+    actual.emplace_back(pkt.Data().begin(), pkt.Data().end());
+  }
+  std::sort(expected.begin(), expected.end());
+  std::sort(actual.begin(), actual.end());
+  EXPECT_EQ(actual, expected);
+}
+
+TEST(RsCodecTest, Interleaving24BitWraparoundRecovery) {
+  // Verify stride=3 modular arithmetic across 0xFFFFFF -> 0x000000 wraparound!
+  gh::FecConfig cfg;
+  cfg.symbol_size = 600;
+  cfg.max_batch = 6;
+  cfg.interleave_depth = 3;
+  cfg.overhead = 0.50f;
+  cfg.max_overhead = 0.50f;
+  cfg.timeout_ms = 20;
+  gh::RsCodec encoder(cfg, true, nullptr, nullptr, nullptr);
+  gh::RsCodec decoder(cfg, false, nullptr, nullptr, nullptr);
+
+  constexpr uint32_t kTotal = 24;
+  std::vector<Bytes> expected;
+  std::vector<gh::Packet> wire, decoded;
+  for (uint32_t i = 0; i < kTotal; ++i) {
+    expected.push_back(MakePayload(400, 500 + i));
+    encoder.OnPacket(MakePacket(expected.back()), wire);
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  DrainRepairs(encoder, wire, 40, 1);
+
+  // Shift seqs so seq 10 becomes 0xFFFFFE, seq 11 = 0xFFFFFF, seq 12 = 0x000000, seq 13 = 0x000001
+  const uint32_t shift = 0xFFFFF4u;
+  for (auto& pkt : wire) {
+    auto d = pkt.Data();
+    const bool repair = (d[3] & gh::fec_wire::kRsRepair) != 0;
+    const uint32_t old_seq = d[0] | (uint32_t(d[1]) << 8) | (uint32_t(d[2]) << 16);
+    const uint32_t new_seq = (old_seq + shift) & 0xFFFFFFu;
+    d[0] = static_cast<uint8_t>(new_seq & 0xFF);
+    d[1] = static_cast<uint8_t>((new_seq >> 8) & 0xFF);
+    d[2] = static_cast<uint8_t>((new_seq >> 16) & 0xFF);
+    if (repair) {
+      d[5] = d[0];
+      d[6] = d[1];
+      d[7] = d[2];
+    }
+    // Drop 3 consecutive packets straddling the 24-bit wrap boundary (0xFFFFFF, 0x000000, 0x000001)
+    if (!repair && (new_seq == 0xFFFFFFu || new_seq == 0x000000u || new_seq == 0x000001u)) {
+      continue;
+    }
+    decoder.OnPacket(std::move(pkt), decoded);
+  }
+  ASSERT_EQ(decoded.size(), expected.size());
+  std::vector<Bytes> actual;
+  for (const auto& pkt : decoded) {
+    actual.emplace_back(pkt.Data().begin(), pkt.Data().end());
+  }
+  std::sort(expected.begin(), expected.end());
+  std::sort(actual.begin(), actual.end());
+  EXPECT_EQ(actual, expected);
+}
+
+TEST(RsCodecTest, ReorderHoldbackDeliversStrictlyInOrderAndBoundsTimeout) {
+  // 1) Clean packets deliver immediately;
+  // 2) Recoverable gap holds subsequent packets and flushes in EXACT sequence order upon recovery;
+  // 3) Unrecoverable gap releases held packets once reorder_hold_ms expires.
+  gh::FecConfig cfg;
+  cfg.symbol_size = 600;
+  cfg.max_batch = 6;
+  cfg.interleave_depth = 1;
+  cfg.overhead = 0.33f; // m=ceil(6*0.33)=2 for k=6
+  cfg.max_overhead = 0.33f;
+  cfg.timeout_ms = 60000;
+  cfg.reorder_hold_ms = 30;
+  gh::RsCodec encoder(cfg, true, nullptr, nullptr, nullptr);
+  gh::RsCodec decoder(cfg, false, nullptr, nullptr, nullptr);
+
+  // Batch 1 (seqs 1..6): drop seq 2 (recoverable via repair)
+  std::vector<Bytes> exp1;
+  std::vector<gh::Packet> wire1, dec1;
+  for (uint32_t i = 0; i < 6; ++i) {
+    exp1.push_back(MakePayload(400, 200 + i));
+    encoder.OnPacket(MakePacket(exp1.back()), wire1);
+  }
+  DrainRepairs(encoder, wire1, 5, 2);
+
+  // Feed source packets 1, 3, 4, 5, 6 (dropping 2): ONLY packet 1 should emit before repair!
+  std::vector<gh::Packet> repairs1;
+  for (auto& pkt : wire1) {
+    const auto d = pkt.Data();
+    const uint32_t seq = d[0] | (uint32_t(d[1]) << 8) | (uint32_t(d[2]) << 16);
+    const bool repair = (d[3] & gh::fec_wire::kRsRepair) != 0;
+    if (repair) {
+      repairs1.push_back(std::move(pkt));
+      continue;
+    }
+    if (seq == 2) continue;
+    decoder.OnPacket(std::move(pkt), dec1);
+  }
+  ASSERT_EQ(dec1.size(), 1u); // seq 1 delivered immediately; seqs 3..6 held waiting for 2!
+
+  // Now deliver first repair -> recovers seq 2 and flushes 2,3,4,5,6 in STRICT order!
+  decoder.OnPacket(std::move(repairs1[0]), dec1);
+  ASSERT_EQ(dec1.size(), 6u);
+  for (uint32_t i = 0; i < 6; ++i) {
+    EXPECT_EQ(Bytes(dec1[i].Data().begin(), dec1[i].Data().end()), exp1[i]);
+  }
+
+  // Batch 2 (seqs 7..12): drop seqs 8, 9, 10 (> m=2, unrecoverable!)
+  std::vector<Bytes> exp2;
+  std::vector<gh::Packet> wire2, dec2;
+  for (uint32_t i = 0; i < 6; ++i) {
+    exp2.push_back(MakePayload(400, 300 + i));
+    encoder.OnPacket(MakePacket(exp2.back()), wire2);
+  }
+  DrainRepairs(encoder, wire2, 5, 2);
+  for (auto& pkt : wire2) {
+    const auto d = pkt.Data();
+    const uint32_t seq = d[0] | (uint32_t(d[1]) << 8) | (uint32_t(d[2]) << 16);
+    const bool repair = (d[3] & gh::fec_wire::kRsRepair) != 0;
+    if (!repair && (seq == 8 || seq == 9 || seq == 10)) continue;
+    decoder.OnPacket(std::move(pkt), dec2);
+  }
+  ASSERT_EQ(dec2.size(), 1u); // only seq 7 emitted; seqs 11, 12 held
+
+  // After reorder_hold_ms (30ms), Tick() must release held seqs 11 and 12 in order!
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  decoder.Tick(dec2);
+  ASSERT_EQ(dec2.size(), 3u);
+  EXPECT_EQ(Bytes(dec2[0].Data().begin(), dec2[0].Data().end()), exp2[0]); // seq 7
+  EXPECT_EQ(Bytes(dec2[1].Data().begin(), dec2[1].Data().end()), exp2[4]); // seq 11
+  EXPECT_EQ(Bytes(dec2[2].Data().begin(), dec2[2].Data().end()), exp2[5]); // seq 12
+}
+
+TEST(AdaptiveOverheadTest, BurstAwareSlowDecayRetainsShieldAcrossCleanGap) {
+  auto ba = gh::AdaptiveOverhead::Create(6, 0.08f, 0.45f, 0.01f, 0.1f);
+  ba->Update(0.0f);
+  ba->Update(0.18f); // clustered burst spike
+  EXPECT_GE(ba->GetEffectiveLoss(), 0.17f);
+  // Simulate 3 decay steps (1.5s clean gap at 2Hz) -> must retain >75% of shield!
+  for (int i = 0; i < 3; ++i) ba->Update(0.0f);
+  EXPECT_GT(ba->GetEffectiveLoss(), 0.13f);
+  // After 60 seconds of genuinely clean link -> decays smoothly back down near 0
+  for (int i = 0; i < 60; ++i) ba->Update(0.0f);
+  EXPECT_LT(ba->GetEffectiveLoss(), 0.02f);
+}
+
+TEST(RsCodecTest, PeerRestartBackwardSeqResyncsSmallAndSourcePackets) {
+  // Regression test: when peer restarts unilaterally, its small-packet and source-packet
+  // sequence counters reset back to 1. Decoder must resync immediately instead of dropping
+  // packets as stale duplicates!
+  gh::FecConfig cfg;
+  cfg.symbol_size = 600;
+  cfg.max_batch = 6;
+  cfg.overhead = 0.20f;
+  cfg.max_overhead = 0.40f;
+  cfg.repeat_ratio = 1.0f;
+  cfg.repeat_ratio_min = 1.0f;
+  cfg.repeat_ratio_max = 2.0f;
+  cfg.reorder_hold_ms = 30;
+  cfg.timeout_ms = 60000;
+
+  gh::RsCodec enc_old(cfg, true, nullptr, nullptr, nullptr);
+  gh::RsCodec decoder(cfg, false, nullptr, nullptr, nullptr);
+
+  // Old peer sends 600 small packets and 5000 source shards
+  std::vector<gh::Packet> wire, decoded;
+  for (uint32_t i = 0; i < 600; ++i) {
+    wire.clear();
+    enc_old.OnPacket(MakePacket(MakePayload(80, i)), wire);
+    decoder.OnPacket(std::move(wire[0]), decoded);
+  }
+  EXPECT_EQ(decoded.size(), 600u);
+
+  decoded.clear();
+  for (uint32_t i = 0; i < 5000; ++i) {
+    wire.clear();
+    enc_old.OnPacket(MakePacket(MakePayload(400, i)), wire);
+    decoder.OnPacket(std::move(wire[0]), decoded);
+  }
+  EXPECT_EQ(decoded.size(), 5000u);
+
+  // Peer restarts unilaterally (brand-new encoder starting at seq=1, sseq=1)!
+  gh::RsCodec enc_new(cfg, true, nullptr, nullptr, nullptr);
+  decoded.clear();
+  for (uint32_t i = 0; i < 20; ++i) {
+    wire.clear();
+    enc_new.OnPacket(MakePacket(MakePayload(80, 9000 + i)), wire);
+    // Feed both copy 0 and paced copy 1 to confirm dedup STILL works after resync
+    DrainRepairs(enc_new, wire, 2, 2);
+    for (auto& p : wire) decoder.OnPacket(std::move(p), decoded);
+  }
+  EXPECT_EQ(decoded.size(), 20u); // ALL 20 new small packets delivered, duplicates still filtered!
+
+  decoded.clear();
+  for (uint32_t i = 0; i < 20; ++i) {
+    wire.clear();
+    enc_new.OnPacket(MakePacket(MakePayload(400, 9500 + i)), wire);
+    decoder.OnPacket(std::move(wire[0]), decoded);
+  }
+  EXPECT_EQ(decoded.size(), 20u); // ALL 20 new source shards delivered cleanly after resync!
+}
+
 } // namespace

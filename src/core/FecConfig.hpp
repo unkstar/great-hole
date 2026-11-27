@@ -19,6 +19,8 @@ struct FecConfig {
     uint32_t symbol_size = 0;          // RaptorQ symbol size, 0 = auto-calculate from MTU
     uint32_t mtu = 1500;               // used for symbol_size calculation
     uint32_t max_batch = 200;          // symbol_count upper limit
+    uint8_t interleave_depth = 1;      // RS block interleaving lanes 1~8 (1=disabled)
+    uint32_t reorder_hold_ms = 0;      // decoder bounded reorder holdback on gap in ms (0=immediate)
     bool obfuscate = true;             // enable IV XOR obfuscation
     uint8_t iv_len = 4;                // IV byte count 1~8
     uint32_t decode_window = 64;       // ring buffer capacity (max 256)

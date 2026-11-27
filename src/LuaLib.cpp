@@ -272,6 +272,12 @@ static void fec_pipeline_new(lua_State* L) {
     lua_getfield(L, 4, "max_batch");
     if (lua_isinteger(L, -1)) cfg.max_batch = (uint32_t)lua_tointeger(L, -1);
     lua_pop(L, 1);
+    lua_getfield(L, 4, "interleave_depth");
+    if (lua_isinteger(L, -1)) cfg.interleave_depth = (uint8_t)lua_tointeger(L, -1);
+    lua_pop(L, 1);
+    lua_getfield(L, 4, "reorder_hold_ms");
+    if (lua_isinteger(L, -1)) cfg.reorder_hold_ms = (uint32_t)lua_tointeger(L, -1);
+    lua_pop(L, 1);
     lua_getfield(L, 4, "obfuscate");
     if (lua_isboolean(L, -1)) cfg.obfuscate = lua_toboolean(L, -1);
     lua_pop(L, 1);

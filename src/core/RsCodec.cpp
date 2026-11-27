@@ -23,8 +23,24 @@ RsCodec::RsCodec(const FecConfig& cfg, bool is_encoder, std::shared_ptr<FecShare
       _OverheadCtrl(overhead_ctrl), _LossPattern(loss_pattern),
       _LastAppliedOverhead(cfg.overhead) {
     if (_Cfg.stats) _Stats = _Cfg.stats.get();
+    _InterleaveStride = std::clamp<uint8_t>(_Cfg.interleave_depth, 1u, kMaxInterleave);
+    ResetLaneStagger(0);
     _ActiveRepairSlots.reserve(64);
     _RepairBufPool.reserve(kMaxRepairPool);
+}
+
+void RsCodec::ResetLaneStagger(uint8_t start_lane) {
+    const uint32_t max_b = std::max<uint32_t>(_Cfg.max_batch, 1u);
+    for (uint8_t offset = 0; offset < _InterleaveStride; ++offset) {
+        const uint8_t l = static_cast<uint8_t>((start_lane + offset) % _InterleaveStride);
+        if (_InterleaveStride == 1) {
+            _Lanes[l].target_batch = max_b;
+        } else {
+            const uint32_t t = static_cast<uint32_t>(
+                std::ceil(static_cast<double>(max_b) * (offset + 1) / _InterleaveStride));
+            _Lanes[l].target_batch = std::clamp<uint32_t>(t, 1u, max_b);
+        }
+    }
 }
 
 uint32_t RsCodec::RsSymbolSize(const FecConfig& cfg) {
@@ -89,11 +105,17 @@ void RsCodec::DrainPacedQueue(std::deque<QueuedPacket>& q,
 void RsCodec::Tick(std::vector<Packet>& out) {
     const auto now = std::chrono::steady_clock::now();
     if (_IsEncoder) {
-        if (_RsHaveBatch && now - _RsBatchStartTime >= std::chrono::milliseconds(_Cfg.timeout_ms)) {
-            if (_Stats) { _Stats->BatchFlushTimeout(); _Stats->AddBatchSize(_RsBatch.size()); }
-            SendRsRepair(_RsBatch, _RsBatchStartSeq);
-            _RsBatch.clear();
-            _RsHaveBatch = false;
+        const auto batch_timeout = std::chrono::milliseconds(_Cfg.timeout_ms);
+        const uint32_t max_b = std::max<uint32_t>(_Cfg.max_batch, 1u);
+        for (uint8_t l = 0; l < _InterleaveStride; ++l) {
+            auto& lane = _Lanes[l];
+            if (lane.active && now - lane.start_time >= batch_timeout) {
+                if (_Stats) { _Stats->BatchFlushTimeout(); _Stats->AddBatchSize(lane.batch.size()); }
+                SendRsRepair(lane.batch, lane.start_seq, _InterleaveStride);
+                lane.batch.clear();
+                lane.active = false;
+                lane.target_batch = max_b;
+            }
         }
         const uint32_t repair_max_age = std::max<uint32_t>(_Cfg.decode_timeout_ms / 2, 150u);
         DrainPacedQueue(_RsPendingRepairs, _RsLastRepairSend, 1000, repair_max_age, now, out);
@@ -106,6 +128,9 @@ void RsCodec::Tick(std::vector<Packet>& out) {
             FlushIdleWireTracker(now);
             UpdateLossRate(now);
             CleanupStaleBatches(now, out);
+            if (_Cfg.reorder_hold_ms > 0) {
+                FlushReorderBuffer(now, out);
+            }
         }
     }
 }
@@ -123,15 +148,23 @@ void RsCodec::MaybeUpdateOverheadCtrl(const std::chrono::steady_clock::time_poin
         return;
     }
 
+    const int64_t since_ms =
+        (_LastOverheadUpdate.time_since_epoch().count() == 0)
+            ? 10000
+            : std::chrono::duration_cast<std::chrono::milliseconds>(now - _LastOverheadUpdate).count();
+    const bool first_sample = (_LastFedPeerLoss < 0.0f);
+    const bool rising = first_sample || (sample > _LastFedPeerLoss + 0.005f);
     const bool gen_changed = (_Shared->peer_loss_gen != _LastPeerLossGen);
-    const bool big_jump = (_LastFedPeerLoss < 0.0f) || (std::fabs(sample - _LastFedPeerLoss) >= 0.02f);
-    const bool interval_due =
-        (_LastOverheadUpdate.time_since_epoch().count() == 0) ||
-        (std::chrono::duration_cast<std::chrono::milliseconds>(now - _LastOverheadUpdate).count() >= 200);
+    const bool sharp_rise = first_sample || (sample - _LastFedPeerLoss >= 0.02f);
 
-    // Rate-limit controller updates to once per new feedback window / >= 200ms
-    // (or immediately on a >= 2% jump) so per-batch calls never oversample stale values.
-    if (gen_changed || big_jump || interval_due) {
+    // Asymmetric update cadence:
+    // - Rising loss: react immediately on sharp rise / new feedback window (or >= 50ms)
+    // - Falling / steady loss: decay at most once per 500ms (2Hz, ~4.1s half-life with a_slow=0.08)
+    //   so 1-2s clean gaps between bursts retain shield while truly clean links relax in ~10s.
+    const bool should_update =
+        rising ? (sharp_rise || gen_changed || since_ms >= 50)
+               : (since_ms >= 500);
+    if (should_update) {
         _OverheadCtrl->Update(sample);
         _LastOverheadUpdate = now;
         _LastPeerLossGen = _Shared->peer_loss_gen;
@@ -167,17 +200,17 @@ void RsCodec::RecordWireSource(uint32_t seq, const std::chrono::steady_clock::ti
     }
 
     const int32_t diff = SeqDiff24(seq, _WireMaxSeq);
+    if (diff > 4096 || diff < -4096) {
+        // Peer restarted or discontinuous sequence jump (forward or backward): resync cleanly
+        _WireMaxSeq = seq;
+        _WireEvalSeq = seq;
+        _WireLastAdvance = now;
+        _WireRxBits.fill(0);
+        SetWireBit(seq);
+        _CurBurst = 0;
+        return;
+    }
     if (diff > 0) {
-        if (diff > 4096) {
-            // Peer restarted or discontinuous sequence jump: resync tracker cleanly
-            _WireMaxSeq = seq;
-            _WireEvalSeq = seq;
-            _WireLastAdvance = now;
-            _WireRxBits.fill(0);
-            SetWireBit(seq);
-            _CurBurst = 0;
-            return;
-        }
         if (static_cast<uint32_t>(diff) >= kWireWin - kWireGrace) {
             // Finalize all pending entries in [_WireEvalSeq .. _WireMaxSeq] before clearing
             while (SeqDiff24(_WireMaxSeq, _WireEvalSeq) >= 0) {
@@ -244,12 +277,21 @@ void RsCodec::UpdateLossRate(const std::chrono::steady_clock::time_point& now) {
             ? 1000
             : std::chrono::duration_cast<std::chrono::milliseconds>(now - _LastLossUpdate).count();
 
+    const float cur_raw = (_WinTotal > 0)
+                              ? (static_cast<float>(_WinLost) / static_cast<float>(_WinTotal))
+                              : 0.0f;
+    // Cold-start / low-rate early spike trigger: fires only when elapsed >= 150ms (so high-speed
+    // steady traffic uses full low-variance 200-shard windows without micro-blip false latches).
+    const bool early_spike = (elapsed_ms >= 150) && (_WinTotal >= 60) && (cur_raw >= 0.06f) &&
+                             (cur_raw > _Shared->latest_loss_rate + 0.04f);
+
     const bool rs_ready = (_WinTotal >= sample_win) ||
+                          early_spike ||
                           (elapsed_ms >= 500 && _WinTotal >= 15) ||
                           (elapsed_ms >= 1000 && _WinTotal >= 5);
 
     if (rs_ready) {
-        const float raw_loss = static_cast<float>(_WinLost) / static_cast<float>(_WinTotal);
+        const float raw_loss = cur_raw;
         uint32_t b_sum = _WinBurstSum;
         uint32_t b_cnt = _WinBurstCount;
         if (_CurBurst > 0) {
@@ -265,9 +307,10 @@ void RsCodec::UpdateLossRate(const std::chrono::steady_clock::time_point& now) {
         const float prev_loss = _Shared->latest_loss_rate;
         _Shared->latest_loss_rate = raw_loss;
         if (raw_loss < 0.005f) {
-            _Shared->latest_burst_len = 0.80f * _Shared->latest_burst_len + 0.20f * 1.0f;
+            // Slow burst-length decay so brief clean gaps don't erase burstiness memory
+            _Shared->latest_burst_len = 0.95f * _Shared->latest_burst_len + 0.05f * 1.0f;
         } else {
-            const float ba = (win_burst > _Shared->latest_burst_len) ? 0.45f : 0.25f;
+            const float ba = (win_burst > _Shared->latest_burst_len) ? 0.45f : 0.15f;
             _Shared->latest_burst_len = ba * win_burst + (1.0f - ba) * _Shared->latest_burst_len;
         }
         _Shared->latest_loss_gen++;
@@ -405,34 +448,51 @@ void RsCodec::EncodePacket(Packet&& p, std::vector<Packet>& out) {
         out.push_back(std::move(op));
     }
 
-    // Batch window bookkeeping
-    if (!_RsHaveBatch) {
-        _RsHaveBatch = true;
-        _RsBatchStartSeq = seq;
-        _RsBatchStartTime = now;
+    // Interleaved batch window bookkeeping (round-robin across _InterleaveStride lanes).
+    // Within each lane, shard sequence numbers advance by exact modular stride `_InterleaveStride`.
+    const uint8_t lane_idx = _InterleaveCursor;
+    _InterleaveCursor = static_cast<uint8_t>((_InterleaveCursor + 1u) % _InterleaveStride);
+    auto& lane = _Lanes[lane_idx];
+    if (!lane.active) {
+        // If all lanes were idle (fresh burst after pause), re-stagger initial batch targets
+        // so lanes flush evenly over time instead of dumping repairs simultaneously.
+        if (_InterleaveStride > 1) {
+            bool any_active = false;
+            for (uint8_t l = 0; l < _InterleaveStride; ++l) {
+                if (_Lanes[l].active) { any_active = true; break; }
+            }
+            if (!any_active) {
+                ResetLaneStagger(lane_idx);
+            }
+        }
+        lane.active = true;
+        lane.start_seq = seq;
+        lane.start_time = now;
     }
-    _RsBatch.push_back(std::move(p));
-    const bool full = _RsBatch.size() >= _Cfg.max_batch;
-    const bool timed_out = (now - _RsBatchStartTime) >= std::chrono::milliseconds(_Cfg.timeout_ms);
+    lane.batch.push_back(std::move(p));
+    const bool full = lane.batch.size() >= lane.target_batch;
+    const bool timed_out = (now - lane.start_time) >= std::chrono::milliseconds(_Cfg.timeout_ms);
     if (full || timed_out) {
         if (_Stats) {
             if (full) _Stats->BatchFlushFull();
             else _Stats->BatchFlushTimeout();
-            _Stats->AddBatchSize(_RsBatch.size());
+            _Stats->AddBatchSize(lane.batch.size());
         }
-        SendRsRepair(_RsBatch, _RsBatchStartSeq);
-        _RsBatch.clear();
-        _RsHaveBatch = false;
+        SendRsRepair(lane.batch, lane.start_seq, _InterleaveStride);
+        lane.batch.clear();
+        lane.active = false;
+        lane.target_batch = std::max<uint32_t>(_Cfg.max_batch, 1u);
     }
 }
 
-void RsCodec::SendRsRepair(const std::vector<Packet>& batch, uint32_t batch_start_seq) {
+void RsCodec::SendRsRepair(const std::vector<Packet>& batch, uint32_t batch_start_seq, uint8_t stride) {
     const uint32_t k = static_cast<uint32_t>(batch.size());
     if (k == 0) return;
+    stride = std::clamp<uint8_t>(stride, 1u, kMaxInterleave);
     const auto now = std::chrono::steady_clock::now();
     const uint32_t T = RsSymbolSize(_Cfg);
 
-    // Update adaptive controller FIRST (rate-limited to new feedback / >=200ms)
+    // Update adaptive controller FIRST (fast rise, 1Hz slow decay)
     MaybeUpdateOverheadCtrl(now);
 
     if (_Cfg.loss_deadband >= 0.0f && _Shared &&
@@ -450,8 +510,10 @@ void RsCodec::SendRsRepair(const std::vector<Packet>& batch, uint32_t batch_star
         const float p_eff = _OverheadCtrl->GetEffectiveLoss();
         if (p_eff > 0.001f) {
             const float peer_burst = _Shared ? _Shared->peer_burst_len : 1.0f;
+            // Interleaving splits physical bursts across `stride` lanes, reducing intra-batch correlation
+            const float eff_burst = 1.0f + (peer_burst - 1.0f) / static_cast<float>(stride);
             const uint32_t m_fb = AdaptiveOverhead::ComputeFiniteBlockRepairs(
-                k, p_eff, peer_burst, _Cfg.overhead, _Cfg.max_overhead, 0.01f, &hit_max);
+                k, p_eff, eff_burst, _Cfg.overhead, _Cfg.max_overhead, 0.01f, &hit_max);
             if (m_fb > m) m = m_fb;
         }
     }
@@ -490,6 +552,8 @@ void RsCodec::SendRsRepair(const std::vector<Packet>& batch, uint32_t batch_star
     const uint32_t bid = batch_start_seq & kSeqMask;
     const float fb_loss = _Shared ? _Shared->latest_loss_rate : 0.0f;
     const uint8_t fb = static_cast<uint8_t>(std::min(fb_loss * 250.0f, 250.0f));
+    // Encode interleave stride-1 in unused flags[0..2] (stride=1 -> 0, backward compatible!)
+    const uint8_t repair_flags = static_cast<uint8_t>(kRsRepair | ((stride - 1u) & 0x07u));
     for (uint32_t j = 0; j < m; j++) {
         Packet op; op._Length = 0;
         op.PushBack(std::span<const uint8_t>(_EncRepBuf[j].data(), T));
@@ -498,7 +562,7 @@ void RsCodec::SendRsRepair(const std::vector<Packet>& batch, uint32_t batch_star
         op.PushFrontLE(static_cast<uint8_t>((bid >> 16) & 0xFF));
         op.PushFrontLE(static_cast<uint16_t>(bid & 0xFFFF));
         op.PushFrontLE(fb);
-        op.PushFrontLE(BuildDword(bid, kRsRepair));
+        op.PushFrontLE(BuildDword(bid, repair_flags));
         if (_RsPendingRepairs.size() >= kMaxPendingRepairs) {
             _RsPendingRepairs.pop_front();
         }
@@ -561,6 +625,7 @@ void RsCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
 
     if (f & kRsRepair) {
         if (p.DataSize() < 5) return;
+        const uint8_t stride = static_cast<uint8_t>((f & 0x07u) + 1u);
         // Sequence two PopFrontLE calls in separate statements (avoids C++ unspecified `|` order)
         const uint16_t bid_lo = p.PopFrontLE<uint16_t>();
         const uint8_t bid_hi = p.PopFrontLE<uint8_t>();
@@ -587,6 +652,7 @@ void RsCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
             }
             rep.bid = bid;
             rep.k = k;
+            rep.stride = stride;
             rep.valid = true;
             rep.completed = false;
             rep.data.clear();
@@ -601,8 +667,9 @@ void RsCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
         std::memcpy(rep.data.data() + off, p.Data().data(), T);
         rep.mask[idx >> 3] |= static_cast<uint8_t>(1u << (idx & 7));
         rep.k = k;
+        rep.stride = stride;
         rep.time = now;
-        RsTryRecover(bid, k, out);
+        RsTryRecover(bid, k, stride, now, out);
         return;
     }
 
@@ -619,16 +686,23 @@ void RsCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
         const uint32_t copy_idx = (seq >> 20) & 0xFu;
 
         // 64-packet modular bitmap dedup on 20-bit sseq:
-        // handles reordered copies cleanly and never drops identical consecutive payloads.
+        // handles reordered copies cleanly, never drops identical consecutive payloads,
+        // and resyncs immediately if the remote peer restarts with a reset sequence counter.
         bool is_dup = false;
-        if (!_SmallInit) {
+        const bool idle_resync =
+            _SmallInit &&
+            (_SmallLastTime.time_since_epoch().count() != 0) &&
+            (std::chrono::duration_cast<std::chrono::milliseconds>(now - _SmallLastTime).count() >= 2000);
+        if (!_SmallInit || idle_resync) {
             _SmallInit = true;
             _SmallMaxSeq = sseq;
             _SmallSeenMask = 1ULL;
             _SmallCopy0Mask = (copy_idx == 0) ? 1ULL : 0ULL;
+            _SmallConsecStale = 0;
         } else {
             const int32_t diff = SeqDiff20(sseq, _SmallMaxSeq);
             if (diff > 0) {
+                _SmallConsecStale = 0;
                 if (diff >= 64) {
                     // Flush fallback small-packet copy-0 accounting on jump
                     if (diff < 2048) {
@@ -659,6 +733,7 @@ void RsCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
             } else {
                 const uint32_t age = static_cast<uint32_t>(-diff);
                 if (age < 64) {
+                    _SmallConsecStale = 0;
                     const uint64_t bit = uint64_t{1} << age;
                     if (copy_idx == 0) _SmallCopy0Mask |= bit;
                     if ((_SmallSeenMask & bit) != 0) {
@@ -667,11 +742,21 @@ void RsCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
                         _SmallSeenMask |= bit;
                     }
                 } else {
-                    // Too old (>64 small packets behind): drop as stale duplicate
-                    is_dup = true;
+                    // Far behind current window: either an isolated stale duplicate or a peer restart!
+                    // Resync immediately on huge backward jump (>=256) or 3 consecutive stale packets.
+                    _SmallConsecStale++;
+                    if (age >= 256 || _SmallConsecStale >= 3) {
+                        _SmallMaxSeq = sseq;
+                        _SmallSeenMask = 1ULL;
+                        _SmallCopy0Mask = (copy_idx == 0) ? 1ULL : 0ULL;
+                        _SmallConsecStale = 0;
+                    } else {
+                        is_dup = true;
+                    }
                 }
             }
         }
+        _SmallLastTime = now;
         if (is_dup) {
             if (_Stats) _Stats->DecDup();
             return;
@@ -687,7 +772,10 @@ void RsCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
     if (_Stats) _Stats->DecSrc();
 
     auto& slot = _RsSrcs[seq & (kRsSrcSlots - 1)];
-    if (slot.valid && slot.seq == seq) {
+    const auto dup_fresh_window = std::chrono::milliseconds(std::max<uint32_t>(_Cfg.decode_timeout_ms * 2, 2000u));
+    const bool slot_is_fresh = (slot.arrived_at.time_since_epoch().count() == 0) ||
+                               ((now - slot.arrived_at) < dup_fresh_window);
+    if (slot.valid && slot.seq == seq && slot_is_fresh) {
         // Already delivered either directly (network duplicate) or via FEC recovery (late reorder).
         if (_Stats) {
             if (slot.recovered) _Stats->ReorderEarly();
@@ -699,18 +787,54 @@ void RsCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
     slot.seq = seq;
     slot.valid = true;
     slot.recovered = false;
+    slot.delivered = false;
+    slot.arrived_at = now;
     slot.payload.assign(T, 0);
     slot.payload[0] = static_cast<uint8_t>(len & 0xFF);
     slot.payload[1] = static_cast<uint8_t>((len >> 8) & 0xFF);
     std::memcpy(slot.payload.data() + 2, p.Data().data(), std::min<size_t>(len, p.DataSize()));
 
-    // Deliver source shard immediately (zero batch delay)
-    Packet op; op._Length = 0;
-    op.PushBack(std::span<const uint8_t>(slot.payload.data() + 2, len));
-    out.push_back(std::move(op));
+    if (_Cfg.reorder_hold_ms == 0) {
+        // Immediate delivery (zero batch/reorder delay)
+        EmitSlotPayload(slot, out);
+    } else if (!_DeliverInit) {
+        _DeliverInit = true;
+        _NextDeliverSeq = seq;
+        _HoldMaxSeq = seq;
+        _GapActive = false;
+        FlushReorderBuffer(now, out);
+    } else {
+        const int32_t d = SeqDiff24(seq, _NextDeliverSeq);
+        if (d > 2048 || d < -4096) {
+            // Peer restart / discontinuous jump (forward or backward): flush held packets then resync
+            if (_GapActive && SeqDiff24(_HoldMaxSeq, _NextDeliverSeq) >= 0) {
+                const uint32_t old_span = std::min<uint32_t>(
+                    static_cast<uint32_t>(SeqDiff24(_HoldMaxSeq, _NextDeliverSeq)), kMaxHoldSpan);
+                for (uint32_t i = 0; i <= old_span; ++i) {
+                    const uint32_t s = (_NextDeliverSeq + i) & kSeqMask;
+                    auto& old_slot = _RsSrcs[s & (kRsSrcSlots - 1)];
+                    if (old_slot.valid && old_slot.seq == s && !old_slot.delivered) {
+                        EmitSlotPayload(old_slot, out);
+                    }
+                }
+            }
+            _NextDeliverSeq = seq;
+            _HoldMaxSeq = seq;
+            _GapActive = false;
+            FlushReorderBuffer(now, out);
+        } else if (d < 0) {
+            // Late wire arrival after holdback skipped past seq: still deliver to help TCP
+            EmitSlotPayload(slot, out);
+        } else {
+            if (SeqDiff24(seq, _HoldMaxSeq) > 0) {
+                _HoldMaxSeq = seq;
+            }
+            FlushReorderBuffer(now, out);
+        }
+    }
 
     // Immediately re-check any active incomplete repair batch covering `seq`
-    // (works for ALL seq in [bid, bid+k), not just seq == bid!)
+    // (works for ALL interleaved seq = bid + i * stride, 0 <= i < k!)
     for (size_t i = 0; i < _ActiveRepairSlots.size();) {
         const uint32_t ridx = _ActiveRepairSlots[i];
         const auto& r = _RsRepairs[ridx];
@@ -719,10 +843,12 @@ void RsCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
             continue;
         }
         const int32_t off = SeqDiff24(seq, r.bid);
-        if (off >= 0 && off < static_cast<int32_t>(r.k)) {
+        const int32_t st = std::max<int32_t>(r.stride, 1);
+        if (off >= 0 && (off % st) == 0 && (off / st) < static_cast<int32_t>(r.k)) {
             const uint32_t bid = r.bid;
             const uint8_t k = r.k;
-            RsTryRecover(bid, k, out);
+            const uint8_t stride = r.stride;
+            RsTryRecover(bid, k, stride, now, out);
             // If completed, UntrackActiveSlot swapped back element into index i
             if (i < _ActiveRepairSlots.size() && _ActiveRepairSlots[i] == ridx) {
                 ++i;
@@ -734,6 +860,81 @@ void RsCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
 
     // Periodically flush loss window when enough packets have finalized
     UpdateLossRate(now);
+}
+
+void RsCodec::EmitSlotPayload(RsSrcSlot& slot, std::vector<Packet>& out) {
+    if (slot.delivered || !slot.valid || slot.payload.size() < 2) return;
+    const uint16_t rlen = static_cast<uint16_t>(slot.payload[0]) |
+                          (static_cast<uint16_t>(slot.payload[1]) << 8);
+    slot.delivered = true;
+    if (slot.payload.size() >= 2u + rlen) {
+        Packet op; op._Length = 0;
+        op.PushBack(std::span<const uint8_t>(slot.payload.data() + 2, rlen));
+        out.push_back(std::move(op));
+    }
+}
+
+void RsCodec::FlushReorderBuffer(const std::chrono::steady_clock::time_point& now,
+                                 std::vector<Packet>& out) {
+    if (!_DeliverInit) return;
+
+    auto drain_contiguous = [&]() {
+        while (true) {
+            auto& s = _RsSrcs[_NextDeliverSeq & (kRsSrcSlots - 1)];
+            if (s.valid && s.seq == _NextDeliverSeq) {
+                if (!s.delivered) {
+                    EmitSlotPayload(s, out);
+                }
+                _NextDeliverSeq = (_NextDeliverSeq + 1) & kSeqMask;
+            } else {
+                break;
+            }
+        }
+    };
+
+    const auto hold_limit = std::chrono::milliseconds(_Cfg.reorder_hold_ms);
+
+    while (true) {
+        drain_contiguous();
+
+        if (SeqDiff24(_HoldMaxSeq, _NextDeliverSeq) < 0) {
+            _GapActive = false;
+            return;
+        }
+
+        // _NextDeliverSeq is missing and at least one future packet is buffered.
+        // Anchor _GapStartTime to the earliest held packet after the gap so no packet
+        // ever waits longer than reorder_hold_ms even across back-to-back gaps.
+        bool found_held = false;
+        std::chrono::steady_clock::time_point earliest_arrived = now;
+        const uint32_t span = static_cast<uint32_t>(SeqDiff24(_HoldMaxSeq, _NextDeliverSeq));
+        for (uint32_t d = 1; d <= span && d <= kMaxHoldSpan + 16; ++d) {
+            const uint32_t cand = (_NextDeliverSeq + d) & kSeqMask;
+            const auto& cs = _RsSrcs[cand & (kRsSrcSlots - 1)];
+            if (cs.valid && cs.seq == cand && !cs.delivered) {
+                found_held = true;
+                earliest_arrived = cs.arrived_at;
+                break;
+            }
+        }
+        if (!found_held) {
+            _NextDeliverSeq = (_HoldMaxSeq + 1) & kSeqMask;
+            _GapActive = false;
+            return;
+        }
+
+        _GapActive = true;
+        _GapStartTime = earliest_arrived;
+
+        const bool over_span = (span >= kMaxHoldSpan);
+        const bool timed_out = (now - _GapStartTime) >= hold_limit;
+        if (!over_span && !timed_out) {
+            return;
+        }
+
+        // Release past the timed-out / overflowed missing sequence
+        _NextDeliverSeq = (_NextDeliverSeq + 1) & kSeqMask;
+    }
 }
 
 void RsCodec::CleanupStaleBatches(const std::chrono::steady_clock::time_point& now,
@@ -749,7 +950,8 @@ void RsCodec::CleanupStaleBatches(const std::chrono::steady_clock::time_point& n
         if (now - r.time <= timeout) {
             const uint32_t bid = r.bid;
             const uint8_t k = r.k;
-            RsTryRecover(bid, k, out);
+            const uint8_t stride = r.stride;
+            RsTryRecover(bid, k, stride, now, out);
             if (i < _ActiveRepairSlots.size() && _ActiveRepairSlots[i] == idx) {
                 ++i;
             }
@@ -764,18 +966,21 @@ void RsCodec::CleanupStaleBatches(const std::chrono::steady_clock::time_point& n
     }
 }
 
-void RsCodec::RsTryRecover(uint32_t bid, uint32_t k, std::vector<Packet>& out) {
+void RsCodec::RsTryRecover(uint32_t bid, uint32_t k, uint8_t stride,
+                           const std::chrono::steady_clock::time_point& now,
+                           std::vector<Packet>& out) {
     const uint32_t T = RsSymbolSize(_Cfg);
     const uint32_t slot_idx = bid & (kRsRepairSlots - 1);
     auto& rep = _RsRepairs[slot_idx];
     if (!rep.valid || rep.bid != bid || rep.completed) return;
     if (k == 0 || k > 255) return;
+    const uint32_t st = std::clamp<uint32_t>(stride, 1u, kMaxInterleave);
 
-    // Collect missing source shards in modular 24-bit range [bid, bid + k)
+    // Collect missing source shards at modular 24-bit positions (bid + i * st)
     std::vector<uint32_t> missing_offsets;
     missing_offsets.reserve(k);
     for (uint32_t i = 0; i < k; i++) {
-        const uint32_t s = (bid + i) & kSeqMask;
+        const uint32_t s = (bid + i * st) & kSeqMask;
         const auto& slot = _RsSrcs[s & (kRsSrcSlots - 1)];
         if (!(slot.valid && slot.seq == s)) {
             missing_offsets.push_back(i);
@@ -811,7 +1016,7 @@ void RsCodec::RsTryRecover(uint32_t bid, uint32_t k, std::vector<Packet>& out) {
     known.reserve(k);
     rows.reserve(k);
     for (uint32_t i = 0; i < k; i++) {
-        const uint32_t s = (bid + i) & kSeqMask;
+        const uint32_t s = (bid + i * st) & kSeqMask;
         const auto& slot = _RsSrcs[s & (kRsSrcSlots - 1)];
         if (!(slot.valid && slot.seq == s)) continue;
         std::vector<uint8_t> row(k, 0);
@@ -839,20 +1044,28 @@ void RsCodec::RsTryRecover(uint32_t bid, uint32_t k, std::vector<Packet>& out) {
     }
 
     if (_Stats) _Stats->RecoverSuccess(static_cast<uint32_t>(missing_offsets.size()));
+    bool need_reorder_flush = false;
     for (uint32_t i : missing_offsets) {
-        const uint32_t s = (bid + i) & kSeqMask;
+        const uint32_t s = (bid + i * st) & kSeqMask;
         auto& slot = _RsSrcs[s & (kRsSrcSlots - 1)];
         slot.seq = s;
         slot.valid = true;
         slot.recovered = true;
+        slot.delivered = false;
+        slot.arrived_at = now;
         slot.payload = std::move(out_src[i]);
-        const uint16_t rlen = static_cast<uint16_t>(slot.payload[0]) |
-                              (static_cast<uint16_t>(slot.payload[1]) << 8);
-        if (slot.payload.size() >= 2 + rlen) {
-            Packet op; op._Length = 0;
-            op.PushBack(std::span<const uint8_t>(slot.payload.data() + 2, rlen));
-            out.push_back(std::move(op));
+        if (_Cfg.reorder_hold_ms == 0) {
+            EmitSlotPayload(slot, out);
+        } else if (!_DeliverInit || SeqDiff24(s, _NextDeliverSeq) < 0) {
+            // Late recovery after holdback skipped past s: emit immediately to assist TCP
+            EmitSlotPayload(slot, out);
+        } else {
+            if (SeqDiff24(s, _HoldMaxSeq) > 0) _HoldMaxSeq = s;
+            need_reorder_flush = true;
         }
+    }
+    if (need_reorder_flush) {
+        FlushReorderBuffer(now, out);
     }
     rep.completed = true;
     if (!rep.data.empty()) {

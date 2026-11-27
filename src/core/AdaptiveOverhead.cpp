@@ -123,7 +123,11 @@ std::unique_ptr<AdaptiveOverhead> AdaptiveOverhead::Create(uint8_t algo, float i
         return std::make_unique<AlgoQuantile>(initial_overhead, max_overhead, window, pct, safety);
     }
     case 6: {
-        float a_slow = std::max(a, 0.15f), a_fast = 0.45f, b_thresh = 0.03f;
+        // Asymmetric decay (~4.1s half-life at 2Hz decay cadence): retains ~78% shield
+        // across 1.5-2s clean gaps between bursts, while relaxing within ~10s when link clears.
+        float a_slow = std::clamp(a * 0.8f, 0.05f, 0.10f);
+        float a_fast = 0.55f;
+        float b_thresh = 0.03f;
         return std::make_unique<AlgoBurstAware>(initial_overhead, max_overhead, a_slow, a_fast,
                                                  b_thresh, safety);
     }
@@ -339,23 +343,22 @@ void AlgoBurstAware::Update(float loss_sample) {
         return;
     }
 
-    if (loss_sample > _BgEwma + _BurstThreshold) {
-        // Sudden loss spike: latch fast track immediately
-        if (!_InBurst) {
-            _BurstEwma = std::max(_BurstEwma, loss_sample);
-            _InBurst = true;
+    if (loss_sample > _BurstEwma) {
+        // Fast attack whenever observed loss exceeds current protection envelope
+        if (loss_sample > _BgEwma + _BurstThreshold) {
+            _BurstEwma = loss_sample;
         } else {
             _BurstEwma = _AlphaFast * loss_sample + (1.0f - _AlphaFast) * _BurstEwma;
         }
+        _InBurst = true;
     } else {
         _InBurst = false;
-        // Slow exponential decay toward current sample (fixed: old code wrote _AlphaSlow * _BurstEwma,
-        // wiping 90% of burst protection in a single update!)
+        // Slow exponential decay so 1-3s clean gaps between bursts don't strip protection
         _BurstEwma = (1.0f - _AlphaSlow) * _BurstEwma + _AlphaSlow * loss_sample;
     }
 
     // Asymmetric background track: faster attack on rising loss, slow decay on recovery
-    const float alpha_bg = (loss_sample > _BgEwma) ? std::max(_AlphaSlow * 3.0f, 0.30f) : _AlphaSlow;
+    const float alpha_bg = (loss_sample > _BgEwma) ? std::max(_AlphaSlow * 4.0f, 0.25f) : _AlphaSlow;
     _BgEwma = alpha_bg * loss_sample + (1.0f - alpha_bg) * _BgEwma;
 }
 

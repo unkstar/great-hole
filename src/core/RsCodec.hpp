@@ -38,6 +38,8 @@ private:
     static constexpr uint32_t kSmallSeqMask = 0xFFFFF;   // 20-bit small-packet seq in dw[0..19]
     static constexpr uint32_t kRsSrcSlots = 4096;        // power of 2
     static constexpr uint32_t kRsRepairSlots = 4096;     // matches kRsSrcSlots: zero in-window collisions
+    static constexpr uint8_t kMaxInterleave = 8;         // max interleaved RS lanes (encoded in flags[0..2])
+    static constexpr uint32_t kMaxHoldSpan = 1024;       // max reorder hold span (< kRsSrcSlots / 2)
     static constexpr size_t kMaxRepairPool = 256;
     static constexpr size_t kMaxPendingRepairs = 512;
     static constexpr size_t kMaxPendingSmall = 256;
@@ -46,15 +48,26 @@ private:
     static constexpr uint32_t kWireWin = 256;
     static constexpr uint32_t kWireGrace = 32;
 
+    struct InterleaveLane {
+        std::vector<Packet> batch;
+        uint32_t start_seq = 0;
+        uint32_t target_batch = 0;      // supports initial stagger across lanes
+        std::chrono::steady_clock::time_point start_time{};
+        bool active = false;
+    };
+
     struct RsSrcSlot {
         uint32_t seq = 0;
         bool valid = false;
         bool recovered = false;         // true if filled by FEC recovery (not direct wire arrival)
+        bool delivered = false;         // true once emitted to upper layer (guards reorder buffer)
+        std::chrono::steady_clock::time_point arrived_at{};
         std::vector<uint8_t> payload;   // T-byte [len|data|pad], capacity reused
     };
     struct RsRepairSlot {
         uint32_t bid = 0;               // full 24-bit batch start seq
         uint8_t k = 0;
+        uint8_t stride = 1;             // interleave stride 1..8 (batch seqs = bid + i * stride)
         bool valid = false;
         bool completed = false;
         std::chrono::steady_clock::time_point time;
@@ -81,12 +94,11 @@ private:
     // ---- encode state ----
     uint32_t _RsSeq = 0;            // source shard sequence (full 24-bit modular ring)
     uint32_t _SmallSeq = 0;         // small-packet sequence (20-bit modular ring)
-    std::vector<Packet> _RsBatch;
-    uint32_t _RsBatchStartSeq = 0;
-    std::chrono::steady_clock::time_point _RsBatchStartTime{};
-    bool _RsHaveBatch = false;
+    std::array<InterleaveLane, kMaxInterleave> _Lanes;
+    uint8_t _InterleaveStride = 1;
+    uint8_t _InterleaveCursor = 0;
 
-    // Rate-limited overhead controller update state (prevents per-batch oversampling)
+    // Rate-limited overhead controller update state (fast rise, slow 1Hz decay)
     std::chrono::steady_clock::time_point _LastOverheadUpdate{};
     uint8_t _LastPeerLossGen = 0;
     float _LastFedPeerLoss = -1.0f;
@@ -109,6 +121,13 @@ private:
     std::vector<std::vector<uint8_t>> _RepairBufPool;  // reusable repair payload buffers
     std::chrono::steady_clock::time_point _LastCleanupTick{};
 
+    // Bounded in-order reorder holdback state (active only when cfg.reorder_hold_ms > 0)
+    bool _DeliverInit = false;
+    uint32_t _NextDeliverSeq = 0;
+    uint32_t _HoldMaxSeq = 0;
+    bool _GapActive = false;
+    std::chrono::steady_clock::time_point _GapStartTime{};
+
     // Raw wire source-shard loss & burst tracker (NEVER masked by FEC recovery)
     std::array<uint64_t, 4> _WireRxBits{};  // 256-bit sliding receive bitmap
     uint32_t _WireMaxSeq = 0;
@@ -128,6 +147,8 @@ private:
     uint64_t _SmallSeenMask = 0;
     uint64_t _SmallCopy0Mask = 0;
     bool _SmallInit = false;
+    uint32_t _SmallConsecStale = 0;
+    std::chrono::steady_clock::time_point _SmallLastTime{};
     uint32_t _SmallWinTotal = 0;
     uint32_t _SmallWinLost = 0;
 
@@ -175,11 +196,16 @@ private:
     void TrackActiveSlot(uint32_t slot_idx);
     void UntrackActiveSlot(uint32_t slot_idx);
 
+    void ResetLaneStagger(uint8_t start_lane);
+    void EmitSlotPayload(RsSrcSlot& slot, std::vector<Packet>& out);
+    void FlushReorderBuffer(const std::chrono::steady_clock::time_point& now, std::vector<Packet>& out);
+
     void EncodePacket(Packet&& p, std::vector<Packet>& out);
-    void SendRsRepair(const std::vector<Packet>& batch, uint32_t batch_start_seq);
+    void SendRsRepair(const std::vector<Packet>& batch, uint32_t batch_start_seq, uint8_t stride);
     void DecodePacket(Packet&& p, std::vector<Packet>& out);
     void CleanupStaleBatches(const std::chrono::steady_clock::time_point& now, std::vector<Packet>& out);
-    void RsTryRecover(uint32_t bid, uint32_t k, std::vector<Packet>& out);
+    void RsTryRecover(uint32_t bid, uint32_t k, uint8_t stride,
+                      const std::chrono::steady_clock::time_point& now, std::vector<Packet>& out);
 };
 
 } // namespace gh
