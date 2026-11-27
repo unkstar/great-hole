@@ -71,22 +71,23 @@ void RaptorQ::SubmitSymbol(const uint8_t* symbol, size_t symbol_len, uint32_t es
                                     + " got " + std::to_string(symbol_len));
     }
 
-    // Reallocate if needed
     if (_nesi == 0) {
-        // Preallocate for up to K + overhead symbols
-        _enc = std::make_unique<uint8_t[]>(_K * _T * 2);
-        _esi = std::make_unique<uint32_t[]>(_K * 2);
+        _enc.reserve(static_cast<size_t>(_K) * _T * 2);
+        _esi.reserve(static_cast<size_t>(_K) * 2);
     }
 
-    std::memcpy(_enc.get() + _nesi * _T, symbol, _T);
-    _esi[_nesi] = esi;
+    const size_t pos = _enc.size();
+    _enc.resize(pos + _T);
+    std::memcpy(_enc.data() + pos, symbol, _T);
+    _esi.push_back(esi);
     _nesi++;
 }
 
 bool RaptorQ::TryDecode(uint8_t* blob, size_t blob_len) {
+    if (_nesi == 0) return false;
     auto* rq = static_cast<rq_t*>(_rq);
     // rq_decode: args are (rq, decoded_output, encoded_input_concatenated, ESI_array, nesi)
-    int ret = rq_decode(rq, blob, _enc.get(), _esi.get(), _nesi);
+    int ret = rq_decode(rq, blob, _enc.data(), _esi.data(), _nesi);
     return ret == 0;
 }
 

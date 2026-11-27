@@ -71,6 +71,13 @@ void LcrqCodec::SendBatch(std::vector<Packet>& out) {
     uint32_t group_seq = ++_GroupSeq;
     uint32_t flags = BuildFlags();
     uint32_t out_symbols = 0;  // set in each path for stats
+    const auto now = std::chrono::steady_clock::now();
+    if (_OverheadCtrl && _Shared &&
+        (_LastOverheadUpdate.time_since_epoch().count() == 0 ||
+         std::chrono::duration_cast<std::chrono::milliseconds>(now - _LastOverheadUpdate).count() >= 200)) {
+        _OverheadCtrl->Update(_Shared->peer_loss_rate);
+        _LastOverheadUpdate = now;
+    }
     float adaptive_ratio = _Cfg.repeat_ratio;
     if (_OverheadCtrl) {
         float oh = _OverheadCtrl->GetOverhead();
@@ -217,7 +224,10 @@ void LcrqCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
     }
     _TotalPackets++;
     uint8_t fb = p.PopFrontLE<uint8_t>();
-    if (_Shared && fb <= 250) { _Shared->peer_loss_rate = static_cast<float>(fb) / 250.0f; }
+    if (_Shared && fb <= 250) {
+        _Shared->peer_loss_rate = static_cast<float>(fb) / 250.0f;
+        _Shared->last_peer_fb_time = std::chrono::steady_clock::now();
+    }
     uint64_t echo = 0;
     bool has_echo = (f & kEcho) != 0;
     if (has_echo) {
@@ -236,6 +246,8 @@ void LcrqCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
             auto now_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
             uint64_t rtt_us = (now_us > echo) ? (now_us - echo) : 0;
             if (rtt_us > 0) { _Shared->rtt_ewma_us = (_Shared->rtt_ewma_us == 0) ? rtt_us : (_Shared->rtt_ewma_us * 7 + rtt_us) / 8; }
+            _Shared->awaiting_ping_reply = false;
+            _Shared->consecutive_ping_lost = 0;
         }
         return;
     }

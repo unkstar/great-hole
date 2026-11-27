@@ -5,22 +5,23 @@
 
 namespace gh {
 
-// GF(256) Vandermonde systematic Reed-Solomon (RFC 5510 style).
+// GF(256) Cauchy systematic Reed-Solomon (strictly MDS for all k + m <= 256).
 //
 // - Systematic: the first k shards are the raw source data, sent immediately
 //   (zero batch delay on the wire).
-// - Repair shards are independent GF linear combinations:
-//       repair_j[b] = SUM_i x_j^i * src[i][b],  x_j = alpha^(k+j)
-//   Any number 0..(255-k) of repair shards may be generated on demand, giving
-//   the same adaptive redundancy freedom as a rateless code in that range.
-// - Decode: given any k shards (source unit rows + Vandermonde repair rows),
+// - Repair shards are Cauchy GF linear combinations:
+//       repair_j[b] = SUM_i C[j][i] * src[i][b],  C[j][i] = 1 / ((k + j) ^ i)
+//   Unlike raw Vandermonde [I | V], every square submatrix of a Cauchy matrix
+//   over GF(256) is guaranteed non-singular, so ANY k shards out of k + m
+//   (for any k + m <= 256) always decode without singular-matrix failures.
+// - Decode: given any k shards (source unit rows + Cauchy repair rows),
 //   invert the k x k coefficient matrix via GF(256) Gaussian elimination.
 //
 // Symbol size T is fixed for the whole batch (all shards T bytes).
 class RS256 {
 public:
-    // Vandermonde coefficient row for repair index j of a k-source batch:
-    // [1, x_j, x_j^2, ..., x_j^(k-1)], x_j = alpha^(k+j).  k bytes.
+    // Cauchy coefficient row for repair index j of a k-source batch:
+    // C[j][i] = inv((k + j) ^ i) for i = 0..k-1. k bytes.
     static std::vector<uint8_t> RepairRow(uint32_t k, uint32_t j);
 
     // Coefficient rows for repair indices 0..m-1 (m*k bytes, row-major).

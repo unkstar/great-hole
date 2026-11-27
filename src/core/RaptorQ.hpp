@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace gh {
 
@@ -60,9 +61,9 @@ private:
     bool _encoded;    // Whether Encode() has been called
 
     // For decode mode
-    std::unique_ptr<uint8_t[]> _enc;   // concatenated encoded symbols
-    std::unique_ptr<uint32_t[]> _esi;  // ESI values
-    uint32_t _nesi;                    // number of submitted symbols
+    std::vector<uint8_t> _enc;   // concatenated encoded symbols (grows dynamically)
+    std::vector<uint32_t> _esi;  // ESI values
+    uint32_t _nesi;              // number of submitted symbols
 };
 
 } // namespace gh

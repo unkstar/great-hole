@@ -19,21 +19,29 @@ class LossPattern;
 struct FecSharedState {
     // Decoder writes when PING received, encoder reads & sends FEEDBACK then clears
     uint64_t pending_feedback_echo = 0;
+    // Decoder sets when raw loss spikes sharply so encoder sends immediate FEEDBACK
+    bool pending_loss_notify = false;
     // Decoder updates when FEEDBACK received (RTT EWMA in microseconds)
     uint64_t rtt_ewma_us = 0;
-    // Encoder writes timestamp of last sent PING
+    // Encoder writes timestamp of last sent PING and tracks unanswered PINGs
     uint64_t last_ping_sent_us = 0;
-    // Consecutive PINGs lost (encoder increments on timeout)
+    bool awaiting_ping_reply = false;
+    // Consecutive PINGs lost (encoder increments when next PING fires without reply)
     uint32_t consecutive_ping_lost = 0;
-    // Latest measured loss rate from decoder [0..1] (encoder reads for feedback byte)
+    // Latest measured RAW wire loss rate from decoder [0..1] (encoder stamps into fb byte)
     float latest_loss_rate = 0.0f;
-    // Peer's measured loss rate [0..1], decoded from the fb byte on incoming
-    // packets. This is the loss on the direction the LOCAL encoder protects,
-    // so the encoder's overhead controller and loss_deadband gate read this —
-    // NOT latest_loss_rate (which is the local decoder's measurement of the
-    // opposite direction; mixing both in one field let a clean reverse
-    // direction zero out the lossy direction's measurement on every packet).
+    // Latest measured loss burst length from decoder (>= 1.0)
+    float latest_burst_len = 1.0f;
+    // Monotonic generation incremented each time local decoder completes a loss window
+    uint8_t latest_loss_gen = 0;
+    // Peer's measured RAW wire loss rate [0..1], decoded from the fb byte on incoming
+    // packets. This is the loss on the direction the LOCAL encoder protects.
     float peer_loss_rate = 0.0f;
+    // Peer's measured burst length (>= 1.0) and loss generation from FEEDBACK packets
+    float peer_burst_len = 1.0f;
+    uint8_t peer_loss_gen = 0;
+    // Timestamp when decoder last observed a valid fb byte from peer
+    std::chrono::steady_clock::time_point last_peer_fb_time{};
 };
 
 // Wire format flags (shared by all codecs and the transport's PING/FEEDBACK)

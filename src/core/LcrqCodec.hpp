@@ -68,6 +68,7 @@ private:
 
     uint32_t _LossGroupCount = 0;
     uint32_t _LossFailCount = 0;
+    std::chrono::steady_clock::time_point _LastOverheadUpdate{};
 
     uint8_t BuildFlags() const;
     uint32_t BuildDword(uint32_t group_seq, uint8_t flags) const;

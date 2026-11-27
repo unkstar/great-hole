@@ -139,7 +139,8 @@ void FecStats::OpenCsv() {
 #endif
     char buf[64];
     std::strftime(buf, sizeof(buf), "%Y%m%d", &tm);
-    _CsvPath = _Cfg.csv_dir + "/fec-test-" + buf + ".csv";
+    const std::string prefix = _Cfg.sys_interface.empty() ? "fec-test" : _Cfg.sys_interface;
+    _CsvPath = _Cfg.csv_dir + "/" + prefix + "-" + buf + ".csv";
     _CsvFile = std::fopen(_CsvPath.c_str(), "a");
     if (!_CsvFile) {
         BOOST_LOG_TRIVIAL(warning) << "FecStats: cannot open csv " << _CsvPath;
@@ -170,7 +171,7 @@ void FecStats::CleanupOldCsv() {
             auto ft = fs::last_write_time(entry.path());
             // fs::file_time_type 基于 file_clock, 需显式转换到 system_clock 再相减
             auto age = std::chrono::duration_cast<std::chrono::hours>(
-                           std::chrono::file_clock::to_sys(ft) - now)
+                           now - std::chrono::file_clock::to_sys(ft))
                            .count();
             if (age > static_cast<std::int64_t>(_Cfg.csv_keep_days * 24)) {
                 fs::remove(entry.path());

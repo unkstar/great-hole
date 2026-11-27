@@ -13,8 +13,9 @@ namespace gh {
 
 // ==================== Adaptive Overhead Algorithms ====================
 //
-// All algorithms receive loss sample [0..1] via Update() and return
-// recommended overhead [0..max_overhead] via GetOverhead().
+// All algorithms receive raw wire loss sample [0..1] via Update() and return
+// recommended overhead [0..max_overhead] via GetOverhead(), plus an effective
+// loss estimate via GetEffectiveLoss() for finite-block-length RS sizing.
 //
 // Base class: algorithm 0 (Static) — always returns fixed config value.
 
@@ -28,6 +29,10 @@ public:
     // Get current recommended overhead
     virtual float GetOverhead() const = 0;
 
+    // Effective loss rate estimate [0..1] for finite-block binomial/burst sizing.
+    // Returns 0 for Static (algo 0) so static mode obeys exact configured overhead.
+    virtual float GetEffectiveLoss() const { return 0.0f; }
+
     // Reset state
     virtual void Reset() = 0;
 
@@ -39,17 +44,25 @@ public:
                                                      float max_overhead,
                                                      float safety = 0.01f,
                                                      float alpha = 0.1f);
+
+    // Exact finite-block-length Binomial tail + Gilbert burst-variance RS repair count.
+    // Solves smallest m in [ceil(k*min_oh), min(255-k, ceil(k*max_oh))] such that:
+    //   1) P(Bin(k + m, p_eff) > m) <= target_batch_fail, AND
+    //   2) When burst_len > 1.05, m also covers Markov burst variance inflation (2*B - 1).
+    static uint32_t ComputeFiniteBlockRepairs(uint32_t k, float p_eff, float burst_len,
+                                              float min_oh, float max_oh,
+                                              float target_batch_fail = 0.005f,
+                                              bool* hit_max = nullptr);
 };
 
 // ==================== Algorithm 0: Static ====================
-//
-// Never adapts. Always returns the configured overhead.
 
 class AlgoStatic : public AdaptiveOverhead {
 public:
     explicit AlgoStatic(float overhead) : _Overhead(overhead) {}
     void Update(float) override {}
     float GetOverhead() const override { return _Overhead; }
+    float GetEffectiveLoss() const override { return 0.0f; }
     void Reset() override {}
     std::string Name() const override { return "Static"; }
 
@@ -58,16 +71,13 @@ private:
 };
 
 // ==================== Algorithm 1: EWMA + Static Safety ====================
-//
-// L_ewma[t] = alpha * L_sample + (1-alpha) * L_ewma[t-1]
-// overhead  = L_ewma / (1 - L_ewma) + safety_margin
-// Clamped to [0, max_overhead].
 
 class AlgoEwmaStatic : public AdaptiveOverhead {
 public:
     AlgoEwmaStatic(float initial_overhead, float max_overhead, float alpha, float safety);
     void Update(float loss_sample) override;
     float GetOverhead() const override;
+    float GetEffectiveLoss() const override { return _EwmaLoss; }
     void Reset() override;
     std::string Name() const override { return "EWMA+StaticSafety"; }
 
@@ -81,11 +91,6 @@ private:
 };
 
 // ==================== Algorithm 2: EWMA + Dynamic Safety ====================
-//
-// Safety margin scales with stddev of loss samples.
-// variance[t] = beta * (sample - mean)² + (1-beta) * variance[t-1]
-// safety      = safety_base + gamma * sqrt(variance)
-// overhead    = ewma / (1 - ewma) + safety
 
 class AlgoEwmaDynamic : public AdaptiveOverhead {
 public:
@@ -93,6 +98,7 @@ public:
                     float safety_base, float gamma);
     void Update(float loss_sample) override;
     float GetOverhead() const override;
+    float GetEffectiveLoss() const override;
     void Reset() override;
     std::string Name() const override { return "EWMA+DynamicSafety"; }
 
@@ -108,12 +114,6 @@ private:
 };
 
 // ==================== Algorithm 3: PI Controller ====================
-//
-// error    = L_target - L_measured  (positive when loss is below target)
-// integral = clamp(integral + error * dt, -i_max, i_max)
-// overhead = Kp * (-error) + Ki * integral
-//
-// Uses fixed dt=1 (per-sample).
 
 class AlgoPI : public AdaptiveOverhead {
 public:
@@ -121,6 +121,7 @@ public:
            float i_max);
     void Update(float loss_sample) override;
     float GetOverhead() const override;
+    float GetEffectiveLoss() const override { return _LastLoss; }
     void Reset() override;
     std::string Name() const override { return "PI"; }
 
@@ -133,13 +134,10 @@ private:
     float _IMax;
     float _Integral;
     float _Overhead;
+    float _LastLoss;
 };
 
 // ==================== Algorithm 4: MIMD ====================
-//
-// On decode failure: overhead *= (1 + lambda_up)      — fast increase
-// On success streak > N_stable: overhead *= (1 - lambda_down) — slow decrease
-// Clamp to [min_overhead, max_overhead].
 
 class AlgoMIMD : public AdaptiveOverhead {
 public:
@@ -147,23 +145,23 @@ public:
              float lambda_down, uint32_t n_stable);
     void Update(float loss_sample) override;
     float GetOverhead() const override;
+    float GetEffectiveLoss() const override { return _LastLoss; }
     void Reset() override;
     std::string Name() const override { return "MIMD"; }
 
 private:
     float _MaxOverhead;
+    float _InitialOverhead;
     float _MinOverhead;
     float _LambdaUp;
     float _LambdaDown;
     uint32_t _NStable;
     float _Overhead;
     uint32_t _SuccessStreak;
+    float _LastLoss;
 };
 
 // ==================== Algorithm 5: Quantile Target ====================
-//
-// Maintains a sliding window of recent loss samples.
-// overhead = Pxx(loss_window) / (1 - Pxx(loss_window)) + safety
 
 class AlgoQuantile : public AdaptiveOverhead {
 public:
@@ -171,6 +169,7 @@ public:
                  float safety);
     void Update(float loss_sample) override;
     float GetOverhead() const override;
+    float GetEffectiveLoss() const override { return computePercentile(); }
     void Reset() override;
     std::string Name() const override { return "Quantile"; }
 
@@ -186,9 +185,10 @@ private:
 
 // ==================== Algorithm 6: Burst-Aware EWMA ====================
 //
-// Two EWMA tracks: background (slow) and burst (fast).
-// When sample > bg + threshold → burst detected, fast track activated.
-// overhead = max(bg_rate, burst_rate) + safety
+// Two asymmetric EWMA tracks: background (fast attack / slow decay) and burst.
+// When sample > bg + threshold -> burst detected, fast track latches peak loss
+// and decays slowly by (1 - alpha_slow) per update interval instead of dropping
+// immediately.
 
 class AlgoBurstAware : public AdaptiveOverhead {
 public:
@@ -196,11 +196,13 @@ public:
                    float alpha_fast, float burst_threshold, float safety);
     void Update(float loss_sample) override;
     float GetOverhead() const override;
+    float GetEffectiveLoss() const override { return std::max(_BgEwma, _BurstEwma); }
     void Reset() override;
     std::string Name() const override { return "BurstAware"; }
 
 private:
     float _MaxOverhead;
+    float _InitialOverhead;
     float _AlphaSlow;
     float _AlphaFast;
     float _BurstThreshold;
@@ -212,21 +214,19 @@ private:
 };
 
 // ==================== Algorithm 7: Gradient Throughput Opt ====================
-//
-// Objective: maximize throughput = (1-overhead) * (1-loss_rate).
-// Maintains two candidate overheads, evaluates which gives higher throughput.
-// epsilon-greedy exploration.
 
 class AlgoGradient : public AdaptiveOverhead {
 public:
     AlgoGradient(float initial_overhead, float max_overhead, float delta, uint32_t eval_interval);
     void Update(float loss_sample) override;
     float GetOverhead() const override;
+    float GetEffectiveLoss() const override { return _LastLoss; }
     void Reset() override;
     std::string Name() const override { return "Gradient"; }
 
 private:
     float _MaxOverhead;
+    float _InitialOverhead;
     float _Delta;
     uint32_t _EvalInterval;
     float _Overhead;

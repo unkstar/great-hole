@@ -3,6 +3,8 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <random>
+#include <set>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -10,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "AdaptiveOverhead.hpp"
+#include "FecStats.hpp"
 #include "RS256.hpp"
 #include "RsCodec.hpp"
 
@@ -32,9 +35,10 @@ gh::Packet MakePacket(const Bytes& bytes) {
   return packet;
 }
 
-void DrainRepairs(gh::RsCodec& encoder, std::vector<gh::Packet>& wire, unsigned count) {
+void DrainRepairs(gh::RsCodec& encoder, std::vector<gh::Packet>& wire, unsigned count,
+                  int sleep_ms = 2) {
   for (unsigned i = 0; i < count; ++i) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
     encoder.Tick(wire);
   }
 }
@@ -60,6 +64,46 @@ TEST(RS256Test, AppliesNonUnitFirstInverseCoefficient) {
   EXPECT_EQ(recovered, source);
 }
 
+TEST(RS256Test, CauchyIsStrictlyMdsNoSingularity) {
+  // Previously-singular Vandermonde case: k=20, m=10, lost={0,3,4}, reps={0,2,5},
+  // plus exhaustive 2-loss and sampled 3-loss/4-loss verification.
+  constexpr uint32_t k = 20;
+  constexpr uint32_t m = 10;
+  constexpr uint32_t T = 64;
+  std::vector<Bytes> source;
+  for (uint32_t i = 0; i < k; ++i) source.push_back(MakePayload(T, i + 1));
+  std::vector<Bytes> repairs;
+  gh::RS256::EncodeRepair(source, T, gh::RS256::BuildCoeffs(k, m), repairs);
+
+  auto verify = [&](const std::vector<uint32_t>& lost, const std::vector<uint32_t>& rep_idxs) {
+    std::vector<Bytes> known, rows, out;
+    for (uint32_t i = 0; i < k; ++i) {
+      if (std::find(lost.begin(), lost.end(), i) != lost.end()) continue;
+      known.push_back(source[i]);
+      rows.emplace_back(k, 0);
+      rows.back()[i] = 1;
+    }
+    for (uint32_t j : rep_idxs) {
+      known.push_back(repairs[j]);
+      rows.push_back(gh::RS256::RepairRow(k, j));
+    }
+    ASSERT_TRUE(gh::RS256::Decode(known, T, rows, out));
+    EXPECT_EQ(out, source);
+  };
+
+  // Exact failure case from raw Vandermonde analysis
+  verify({0, 3, 4}, {0, 2, 5});
+  verify({1, 7, 13, 19}, {0, 3, 6, 9});
+  // Exhaustive 3-loss with non-consecutive repair indices (0, 2, 5)
+  for (uint32_t a = 0; a < k; ++a) {
+    for (uint32_t b = a + 1; b < k; ++b) {
+      for (uint32_t c = b + 1; c < k; ++c) {
+        verify({a, b, c}, {0, 2, 5});
+      }
+    }
+  }
+}
+
 class RsRecoveryTest : public ::testing::TestWithParam<std::tuple<int, bool, bool>> {};
 
 TEST_P(RsRecoveryTest, PreservesExactPayloads) {
@@ -80,7 +124,6 @@ TEST_P(RsRecoveryTest, PreservesExactPayloads) {
   }
   ASSERT_EQ(wire.size(), cfg.max_batch);
   for (const auto& packet : wire) {
-    // Five wire bytes precede the length-prefixed RS symbol.
     EXPECT_EQ(packet.DataSize(), cfg.symbol_size + 5);
   }
   DrainRepairs(encoder, wire, highRepairIndex ? 6 : 2);
@@ -150,7 +193,6 @@ TEST(RsCodecTest, ClearsPaddingWhenSourceSlotsAreReused) {
     if (!repair && data[0] == 2) {
       continue;
     }
-    // Advance the batch by one 4096-slot source-ring cycle.
     data[1] = 0x10;
     if (repair) {
       data[6] = 0x10;
@@ -202,6 +244,9 @@ TEST(RsCodecTest, ClampsSmallPacketRedundancyToConfiguredFloor) {
   gh::RsCodec encoder(cfg, true, nullptr, &controller, nullptr);
   std::vector<gh::Packet> wire;
   encoder.OnPacket(MakePacket(MakePayload(100, 1)), wire);
+  // Copy 0 is emitted synchronously; extra copies are paced out via Tick()
+  EXPECT_EQ(wire.size(), 1);
+  DrainRepairs(encoder, wire, 8, 3);
   EXPECT_EQ(wire.size(), 5);
 }
 
@@ -237,6 +282,224 @@ TEST(RsCodecTest, ExplicitLossDeadbandStillSuppressesRepairs) {
   }
   DrainRepairs(encoder, wire, 3);
   EXPECT_EQ(wire.size(), cfg.max_batch);
+}
+
+TEST(RsCodecTest, SmallPacketDedupHandlesReorderAndIdenticalPayloads) {
+  gh::FecConfig cfg;
+  cfg.overhead = 0.08f;
+  cfg.max_overhead = 0.50f;
+  gh::AlgoStatic ctrl(0.08f);
+  gh::RsCodec encoder(cfg, true, nullptr, &ctrl, nullptr);
+  gh::RsCodec decoder(cfg, false, nullptr, nullptr, nullptr);
+
+  const Bytes pktA = MakePayload(80, 1);
+  const Bytes pktB = MakePayload(80, 2);
+  const Bytes pktC = MakePayload(80, 2); // intentionally identical payload to pktB!
+
+  std::vector<gh::Packet> wireA, wireB, wireC;
+  encoder.OnPacket(MakePacket(pktA), wireA);
+  DrainRepairs(encoder, wireA, 6, 3);
+  encoder.OnPacket(MakePacket(pktB), wireB);
+  DrainRepairs(encoder, wireB, 6, 3);
+  encoder.OnPacket(MakePacket(pktC), wireC);
+  DrainRepairs(encoder, wireC, 6, 3);
+  ASSERT_GE(wireA.size(), 2u);
+  ASSERT_GE(wireB.size(), 2u);
+  ASSERT_GE(wireC.size(), 2u);
+
+  // Interleave/reorder copies: A0, B0, A1, B1, C0, C1 -> must deliver A, B, C exactly once each
+  std::vector<gh::Packet> decoded;
+  decoder.OnPacket(std::move(wireA[0]), decoded);
+  decoder.OnPacket(std::move(wireB[0]), decoded);
+  decoder.OnPacket(std::move(wireA[1]), decoded);
+  decoder.OnPacket(std::move(wireB[1]), decoded);
+  decoder.OnPacket(std::move(wireC[0]), decoded);
+  decoder.OnPacket(std::move(wireC[1]), decoded);
+
+  ASSERT_EQ(decoded.size(), 3u);
+  EXPECT_EQ(Bytes(decoded[0].Data().begin(), decoded[0].Data().end()), pktA);
+  EXPECT_EQ(Bytes(decoded[1].Data().begin(), decoded[1].Data().end()), pktB);
+  EXPECT_EQ(Bytes(decoded[2].Data().begin(), decoded[2].Data().end()), pktC);
+}
+
+TEST(RsCodecTest, RawLossIsNotMaskedByFecRecovery) {
+  // Even when FEC recovers 100% of dropped source shards, decoder must still report
+  // true ~10% raw wire loss (fixing the self-defeating negative feedback loop).
+  gh::FecConfig cfg;
+  cfg.symbol_size = 600;
+  cfg.max_batch = 10;
+  cfg.overhead = 0.50f;
+  cfg.max_overhead = 0.60f;
+  cfg.timeout_ms = 60000;
+  cfg.loss_window_groups = 25; // sample window = 100 shards
+
+  auto shared_dec = std::make_shared<gh::FecSharedState>();
+  gh::RsCodec encoder(cfg, true, nullptr, nullptr, nullptr);
+  gh::RsCodec decoder(cfg, false, shared_dec, nullptr, nullptr);
+
+  uint32_t total_sent = 0;
+  uint32_t total_delivered = 0;
+  for (uint32_t batch = 0; batch < 25; ++batch) {
+    std::vector<gh::Packet> wire, decoded;
+    for (uint32_t i = 0; i < cfg.max_batch; ++i) {
+      encoder.OnPacket(MakePacket(MakePayload(400, batch * 20 + i)), wire);
+      total_sent++;
+    }
+    DrainRepairs(encoder, wire, 8, 2);
+    for (auto& pkt : wire) {
+      const auto d = pkt.Data();
+      const uint32_t seq = d[0] | (uint32_t(d[1]) << 8) | (uint32_t(d[2]) << 16);
+      const bool repair = (d[3] & gh::fec_wire::kRsRepair) != 0;
+      // Drop exactly 1 out of every 10 source shards (10% wire loss)
+      if (!repair && (seq % 10 == 5)) continue;
+      decoder.OnPacket(std::move(pkt), decoded);
+    }
+    total_delivered += static_cast<uint32_t>(decoded.size());
+  }
+
+  EXPECT_EQ(total_delivered, total_sent); // 100% recovered!
+  EXPECT_NEAR(shared_dec->latest_loss_rate, 0.10f, 0.025f); // Raw wire loss STILL ~10%!
+}
+
+TEST(RsCodecTest, AdaptiveRecoveryUnder8PercentBurstLoss) {
+  // End-to-end closed-loop adaptive test: 8% loss with 2-packet bursts, algo=6 (BurstAware).
+  // Old code left ~5-6% residual loss; fixed code must adapt up and recover >92% of losses.
+  gh::FecConfig cfg;
+  cfg.symbol_size = 600;
+  cfg.max_batch = 20;
+  cfg.overhead = 0.08f;
+  cfg.max_overhead = 0.60f;
+  cfg.safety_margin = 0.01f;
+  cfg.algo = 6;
+  cfg.loss_alpha = 0.1f;
+  cfg.loss_window_groups = 30; // 120 shards/window
+  cfg.timeout_ms = 60000;
+
+  auto shared_enc = std::make_shared<gh::FecSharedState>();
+  auto shared_dec = std::make_shared<gh::FecSharedState>();
+  auto ctrl = gh::AdaptiveOverhead::Create(cfg.algo, cfg.overhead, cfg.max_overhead,
+                                           cfg.safety_margin, cfg.loss_alpha);
+  gh::RsCodec encoder(cfg, true, shared_enc, ctrl.get(), nullptr);
+  gh::RsCodec decoder(cfg, false, shared_dec, nullptr, nullptr);
+
+  std::mt19937 rng(20261128);
+  std::uniform_real_distribution<double> uni(0.0, 1.0);
+  // 2-state Gilbert burst model: 8% steady loss, avg burst length = 2
+  const double p_bg = 0.5;
+  const double p_gb = p_bg * 0.08 / 0.92;
+  bool in_bad = false;
+  auto should_drop = [&]() {
+    double r = uni(rng);
+    if (in_bad) { if (r < p_bg) in_bad = false; }
+    else { if (r < p_gb) in_bad = true; }
+    return in_bad;
+  };
+
+  uint32_t eval_sent = 0, eval_delivered = 0, eval_wire_lost = 0;
+  for (uint32_t batch = 0; batch < 100; ++batch) {
+    // Propagate decoder feedback back to encoder (simulating reverse fb + FEEDBACK)
+    shared_enc->peer_loss_rate = shared_dec->latest_loss_rate;
+    shared_enc->peer_burst_len = shared_dec->latest_burst_len;
+    shared_enc->peer_loss_gen = shared_dec->latest_loss_gen;
+    shared_enc->last_peer_fb_time = std::chrono::steady_clock::now();
+
+    std::vector<gh::Packet> wire, decoded;
+    for (uint32_t i = 0; i < cfg.max_batch; ++i) {
+      encoder.OnPacket(MakePacket(MakePayload(400, batch * 31 + i)), wire);
+    }
+    // Drain repairs immediately (fast tick loop)
+    for (int t = 0; t < 20; ++t) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      encoder.Tick(wire);
+    }
+    for (auto& pkt : wire) {
+      const bool repair = (pkt.Data()[3] & gh::fec_wire::kRsRepair) != 0;
+      if (should_drop()) {
+        if (!repair && batch >= 20) eval_wire_lost++;
+        continue;
+      }
+      decoder.OnPacket(std::move(pkt), decoded);
+    }
+    if (batch >= 20) {
+      eval_sent += cfg.max_batch;
+      eval_delivered += static_cast<uint32_t>(decoded.size());
+    }
+  }
+
+  const double raw_loss = static_cast<double>(eval_wire_lost) / eval_sent;
+  const double residual_loss = static_cast<double>(eval_sent - eval_delivered) / eval_sent;
+  EXPECT_GT(raw_loss, 0.05);
+  EXPECT_LT(residual_loss, 0.015); // < 1.5% residual even under 8% Gilbert(B=2) burst loss!
+}
+
+TEST(AdaptiveOverheadTest, AlgoPiSignAndAlgoBurstAwareDecayAndFiniteBlockSizing) {
+  // AlgoPI must increase overhead under sustained high loss (fixed sign bug)
+  auto pi = gh::AdaptiveOverhead::Create(3, 0.08f, 0.60f, 0.01f, 0.1f);
+  const float oh0 = pi->GetOverhead();
+  for (int i = 0; i < 20; ++i) pi->Update(0.10f);
+  EXPECT_GT(pi->GetOverhead(), oh0 + 0.15f);
+
+  // AlgoBurstAware must NOT drop 90% of burst estimate in a single calm update
+  auto ba = gh::AdaptiveOverhead::Create(6, 0.08f, 0.60f, 0.01f, 0.1f);
+  ba->Update(0.01f);
+  ba->Update(0.15f); // burst trigger
+  const float peak_loss = ba->GetEffectiveLoss();
+  EXPECT_GE(peak_loss, 0.14f);
+  ba->Update(0.02f); // one calm sample -> slow decay (0.9 * 0.15 + 0.1 * 0.02 = 0.137)
+  EXPECT_GT(ba->GetEffectiveLoss(), 0.11f);
+
+  // Finite-block binomial+burst sizing at p=8%/10%, k=20
+  EXPECT_GE(gh::AdaptiveOverhead::ComputeFiniteBlockRepairs(20, 0.08f, 1.0f, 0.08f, 0.50f, 0.01f), 6u);
+  EXPECT_GE(gh::AdaptiveOverhead::ComputeFiniteBlockRepairs(20, 0.10f, 2.0f, 0.08f, 0.50f, 0.01f), 7u);
+  // Exact float ceil boundary: 20 * 0.60f must cap at 12 (0.60), NOT 13 (0.65)
+  EXPECT_LE(gh::AdaptiveOverhead::ComputeFiniteBlockRepairs(20, 0.40f, 2.0f, 0.08f, 0.60f, 0.01f), 12u);
+  // Clean link p=0% stays at floor
+  EXPECT_EQ(gh::AdaptiveOverhead::ComputeFiniteBlockRepairs(20, 0.0f, 1.0f, 0.08f, 0.50f, 0.01f), 2u);
+}
+
+TEST(RsCodecTest, Seq24BitWraparoundRecovery) {
+  gh::FecConfig cfg;
+  cfg.symbol_size = 600;
+  cfg.max_batch = 4;
+  cfg.overhead = 0.50f;
+  cfg.max_overhead = 0.50f;
+  cfg.timeout_ms = 60000;
+  gh::RsCodec encoder(cfg, true, nullptr, nullptr, nullptr);
+  gh::RsCodec decoder(cfg, false, nullptr, nullptr, nullptr);
+
+  std::vector<Bytes> expected;
+  std::vector<gh::Packet> wire, decoded;
+  for (unsigned i = 0; i < 4; ++i) {
+    expected.push_back(MakePayload(400, 100 + i));
+    encoder.OnPacket(MakePacket(expected.back()), wire);
+  }
+  DrainRepairs(encoder, wire, 4, 2);
+  // Shift batch start seq from 1 to 0xFFFFFE -> batch covers 0xFFFFFE, 0xFFFFFF, 0x000000, 0x000001
+  for (auto& pkt : wire) {
+    auto d = pkt.Data();
+    const bool repair = (d[3] & gh::fec_wire::kRsRepair) != 0;
+    const uint32_t old_seq = d[0] | (uint32_t(d[1]) << 8) | (uint32_t(d[2]) << 16);
+    const uint32_t new_seq = (old_seq + 0xFFFFFDu) & 0xFFFFFFu;
+    d[0] = static_cast<uint8_t>(new_seq & 0xFF);
+    d[1] = static_cast<uint8_t>((new_seq >> 8) & 0xFF);
+    d[2] = static_cast<uint8_t>((new_seq >> 16) & 0xFF);
+    if (repair) {
+      d[5] = d[0];
+      d[6] = d[1];
+      d[7] = d[2];
+    }
+    // Drop seq = 0x000000 (the exact wrapped sequence number!)
+    if (!repair && new_seq == 0u) continue;
+    decoder.OnPacket(std::move(pkt), decoded);
+  }
+  ASSERT_EQ(decoded.size(), 4u);
+  std::vector<Bytes> actual;
+  for (const auto& pkt : decoded) {
+    actual.emplace_back(pkt.Data().begin(), pkt.Data().end());
+  }
+  std::sort(expected.begin(), expected.end());
+  std::sort(actual.begin(), actual.end());
+  EXPECT_EQ(actual, expected);
 }
 
 } // namespace
