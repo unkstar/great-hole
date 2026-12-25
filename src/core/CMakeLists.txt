@@ -21,6 +21,7 @@ foreach(suffix "" "-asan")
     EndpointUdpMux.cpp
     EndpointUdpDynMux.cpp
     EndpointTcpPool.cpp
+    EndpointFakeTcp.cpp
     FecCodec.cpp
     FecPipeline.cpp
     FecStats.cpp

@@ -36,3 +36,9 @@ target_link_libraries(tcp_pool_test PRIVATE great-hole-core-asan GTest::gtest_ma
 target_compile_options(tcp_pool_test PRIVATE -fsanitize=address -fno-omit-frame-pointer)
 target_link_options(tcp_pool_test PRIVATE -fsanitize=address)
 gtest_discover_tests(tcp_pool_test)
+
+add_executable(fake_tcp_test TestFakeTcp.cpp)
+target_link_libraries(fake_tcp_test PRIVATE great-hole-core-asan GTest::gtest_main)
+target_compile_options(fake_tcp_test PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+target_link_options(fake_tcp_test PRIVATE -fsanitize=address)
+gtest_discover_tests(fake_tcp_test)

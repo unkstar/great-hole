@@ -96,7 +96,63 @@ p_rx:stop(); p_tx:stop(); t:stop(); ch:stop(); pool:stop()
 -- local ch = pool:create_channel("<同上PSK>", "203.0.113.5", 24433, { conns = 8, affinity = "5tuple" })
 ```
 
-可通过 `ch:channel_stats()` 读取运行时指标表(`tx_packets`、`rx_packets`、`tx_records`、`rx_records`、`aqm_drops_tcp`、`aqm_drops_udp`、`auth_failures`、`tarpit_activations`、`reconnects`、`ready_conns`、`min_rtt_us`、`max_rtt_us`)。
+可通过 `pool:channel_stats(ch)` 读取运行时指标表(`tx_packets`、`rx_packets`、`tx_records`、`rx_records`、`aqm_drops_tcp`、`aqm_drops_udp`、`auth_failures`、`tarpit_activations`、`reconnects`、`ready_conns`、`min_rtt_us`、`max_rtt_us`)。
+
+### 2.2c `hole.fake_tcp(cfg)` — 用户态有状态假 TCP(SACK 原密文补洞 + 0-RTT 乱序直投 FEC)
+
+针对**「高物理丢包(5%~25%)+ 严苛入站 UDP 清洗 + 严格状态防火墙(`nf_conntrack_tcp_be_liberal = 0` / 状态 DPI)」**叠加场景(此时裸 UDP FEC 被限流、无状态假 TCP 被 `be_liberal = 0` 判 `INVALID` 或长连接截断、内核 `tcp_pool` 因按序交付产生 1~2 RTT 队头阻塞):
+
+- **内外双层解耦架构**:对外通过独立 L3 承载 TUN(如 `utcp0`,配合常规 `DNAT` / `MASQUERADE`,无需修改 `be_liberal=0`,无需 `INPUT DROP` 防内核抢发 `RST`)运行完整 RFC 793/2018/7323 有状态 TCP 状态机(三次握手 `MSS/WScale/SACK_PERM/Timestamps`、8 MB 发送底稿缓冲、SACK 精确原序号+原密文字节补洞重传、TLP/RTO 尾包保护);对内采用**单段自包含确定性偏移 AEAD 帧**(64-bit 相对字节序号派生 Nonce,无缝跨越 `2^32` SEQ 回绕),乱序到达段验证解密后**0-RTT 立即直投 `fec_pipeline` 或内层 TUN**,彻底消除 TCP 队头阻塞。
+- **选型建议**:`0%` 物理丢包但限制 UDP 的链路优先使用 `hole.tcp_pool`(内核 GSO + Super-Record 载荷效率最高);**存在真实物理丢包且限制 UDP 的链路**使用 `hole.fake_tcp + hole.fec_pipeline`。
+- **流亲和与微秒级 Pacing**:`affinity = "5tuple"`(默认)对原始 L3 IP 包按五元组固定外层连接(零跨连接乱序),对 `fec_pipeline` 帧采取主连接 FIFO 优先 + 高在途溢出分担;内置 256 KB 突发令牌桶与微秒级事件驱动 `_PacingTimer` + 无缺口真实线速 RTT 采样。
+
+```lua
+-- 服务端示例 (宿主机将外网端口 DNAT 至承载 TUN 虚拟地址 198.51.100.2:24434)
+local ftcp = hole.fake_tcp({
+    tun             = "utcp0",
+    local_ip        = "198.51.100.2",
+    local_port      = 24434,
+    cipher          = "aes-256-gcm",
+    verify_checksum = true,
+})
+local ch = ftcp:create_channel("<至少16字节高熵PSK>", {
+    conns              = 4,
+    affinity           = "5tuple",
+    max_tx_mbps        = 225.0,
+    min_tx_mbps        = 30.0,
+    inflight_cap_bytes = 8388608,
+    rtt_inflate_ms     = 80,
+})
+local t = hole.tun("fec0") -- 建议内层 TUN MTU 设为 1320 (配合外层单段 <=1480B 零分片)
+local shared = hole.fec_shared_state()
+local fec_cfg = {
+    fec_codec        = "rs",
+    mtu              = 1320,
+    symbol_size      = 1360,
+    max_batch        = 16,
+    timeout_ms       = 5,
+    algo             = 6,
+    overhead         = 0.04,
+    max_overhead     = 0.55,
+    loss_deadband    = 0.005,
+    repeat_ratio     = 0.0,
+    repeat_ratio_min = 0.0,
+    repeat_ratio_max = 3.0,
+    interleave_depth = 2,
+    reorder_hold_ms  = 0,
+    ping_interval_ms = 200,
+}
+local enc = hole.fec_pipeline(t, {}, ch, fec_cfg, true, shared)
+local dec = hole.fec_pipeline(ch, {}, t, fec_cfg, false, shared)
+hole.wait_for_exit()
+enc:stop(); dec:stop(); t:stop(); ch:stop(); ftcp:stop()
+
+-- 客户端示例 (宿主机对 198.51.100.0/30 出站 TCP 做 MASQUERADE):
+-- local ftcp = hole.fake_tcp({ tun = "utcp0", local_ip = "198.51.100.2", cipher = "aes-256-gcm" })
+-- local ch = ftcp:create_channel("<同上PSK>", "203.0.113.5:24434", { conns = 4, affinity = "5tuple", max_tx_mbps = 205.0 })
+```
+
+可通过 `ftcp:stats(ch)` 读取运行时遥测表(`ready_conns`、`tx_packets`、`rx_packets`、`ooo_direct_deliveries`、`hole_patch_retransmits`、`rto_retransmits`、`sack_acks_sent`、`aqm_drops`、`auth_failures`、`reconnects`、`srtt_ms`、`min_rtt_ms`、`cur_pacing_mbps`)。
 
 ### 2.3 `hole.udp_mux_server(port)` / `hole.tun(name)`
 

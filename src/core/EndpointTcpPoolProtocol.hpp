@@ -38,8 +38,8 @@ inline TcpPoolCipher ParseTcpPoolCipher(std::string_view s) {
 }
 
 inline TcpPoolAffinity ParseTcpPoolAffinity(std::string_view s) {
-  if (s == "5tuple" || s == "flow") return TcpPoolAffinity::kFiveTuple;
-  if (s == "least_unsent" || s == "least") return TcpPoolAffinity::kLeastUnsent;
+  if (s == "5tuple" || s == "flow" || s == "sticky") return TcpPoolAffinity::kFiveTuple;
+  if (s == "least_unsent" || s == "least" || s == "least_inflight") return TcpPoolAffinity::kLeastUnsent;
   if (s == "round_robin" || s == "rr") return TcpPoolAffinity::kRoundRobin;
   throw std::invalid_argument("tcp_pool: unknown affinity '" + std::string(s) + "'");
 }

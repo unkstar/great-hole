@@ -568,97 +568,187 @@ Omni::Fiber::Coroutine<void> FecPipeline::Process() {
                     }
                     co_return;
                 }
+            } else if (in_tun != nullptr && in_tun->NativeFd() >= 0) {
+                BOOST_LOG_TRIVIAL(info) << "FecPipeline(" << this << ") mode=" << mode
+                                        << " (inline generic-endpoint FEC encoder)";
+                RS256::InitTables();
+                auto codec = FecCodec::Create(_Cfg, true, _Shared, _OverheadCtrl.get(), nullptr);
+                std::vector<Packet> out;
+                out.reserve(64);
+                EncoderControlState ctrl;
+                auto last_codec_tick = std::chrono::steady_clock::now();
+                boost::asio::steady_timer timer(_Io);
+                const int tun_fd = in_tun->NativeFd();
+
+                auto flush_generic_out = [&](std::vector<Packet>& batch) -> Omni::Fiber::Coroutine<void> {
+                    if (batch.empty()) {
+                        co_return;
+                    }
+                    if (_Stats) {
+                        _Stats->OutBatch(static_cast<uint32_t>(batch.size()));
+                    }
+                    for (auto& op : batch) {
+                        if (op._Length == 0) {
+                            continue;
+                        }
+                        for (auto* f : raw_filters) {
+                            f->ApplyRawSync(op._Data.data() + op._Offset, op._Length);
+                        }
+                        ErrorCode ec;
+                        if (!_Out->TryWriteSync(op, ec)) {
+                            ec = co_await _Out->Write(op, _Stop);
+                        }
+                        if (ec && IsCritical(ec)) {
+                            BOOST_LOG_TRIVIAL(error) << "FecPipeline(" << this << ") write error: " << ec.message();
+                            batch.clear();
+                            throw SystemError(ec, "FecPipeline write error");
+                        }
+                    }
+                    batch.clear();
+                };
+
+                while (!_Stop.IsTriggered()) {
+                    int read_cnt = 0;
+                    bool hit_eagain = false;
+                    for (int burst = 0; burst < 32; ++burst) {
+                        Packet p;
+                        ssize_t n = ::read(tun_fd, p._Data.data() + p._Offset, Packet::kCapacity);
+                        if (n > 0) {
+                            p._Length = static_cast<std::size_t>(n);
+                            ++read_cnt;
+                            codec->OnPacket(std::move(p), out);
+                            if (out.size() >= 32) {
+                                co_await flush_generic_out(out);
+                            }
+                        } else if (n < 0 && errno == EINTR) {
+                            continue;
+                        } else {
+                            hit_eagain = true;
+                            break;
+                        }
+                    }
+
+                    const auto now = std::chrono::steady_clock::now();
+                    StepEncoderControlAndStats(_Cfg, _Shared, _Stats, ctrl, out, now);
+                    if (read_cnt == 0 || now - last_codec_tick >= std::chrono::microseconds(500)) {
+                        last_codec_tick = now;
+                        codec->Tick(out);
+                    }
+                    if (!out.empty()) {
+                        co_await flush_generic_out(out);
+                    }
+
+                    if (!hit_eagain && read_cnt == 32) {
+                        // Yield briefly to io_context so outer transport RX/ACKs and pacing timers stay interleaved
+                        timer.expires_after(std::chrono::microseconds(0));
+                        co_await timer.async_wait(Omni::Fiber::AsioUseFiber);
+                    } else {
+                        timer.expires_after(std::chrono::milliseconds(2));
+                        co_await Omni::Fiber::Select(
+                            Omni::Fiber::SelectPair(_Stop.GetFiberCancelEvent(), [] {}),
+                            Omni::Fiber::SelectPair(
+                                in_tun->NativeStream().async_wait(
+                                    boost::asio::posix::stream_descriptor::wait_read,
+                                    boost::asio::bind_cancellation_slot(_Stop.AsioSlot().Slot(),
+                                                                        Omni::Fiber::AsioUseFiber)),
+                                Omni::Fiber::AsioApply([](auto ec) { return ec; })),
+                            Omni::Fiber::SelectPair(
+                                timer.async_wait(boost::asio::bind_cancellation_slot(_Stop.AsioSlot().Slot(),
+                                                                                   Omni::Fiber::AsioUseFiber)),
+                                Omni::Fiber::AsioApply([](auto ec) { return ec; })));
+                    }
+                }
+                co_return;
             }
         } else {
             auto* in_ch = dynamic_cast<UdpDynMux::Channel*>(_In.get());
             auto* out_tun = dynamic_cast<Tun*>(_Out.get());
-            if (in_ch != nullptr && out_tun != nullptr && out_tun->NativeFd() >= 0) {
-                if (mode >= 3) {
-                    int rx_evfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-                    int stop_evfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-                    if (rx_evfd >= 0 && stop_evfd >= 0) {
-                        BOOST_LOG_TRIVIAL(info) << "FecPipeline(" << this << ") mode=" << mode
-                                                << " (dedicated FEC decoder thread)";
-                        auto ring = std::make_shared<FecRxRing>(rx_evfd);
-                        in_ch->SetDirectRawRx([ring](uint8_t* data, std::size_t len) -> bool {
-                            ring->Push(data, len);
-                            return true;
-                        });
-                        std::thread dec_thread(RunFecDecoderThread, out_tun->NativeFd(), ring,
-                                               std::move(raw_filters), _Cfg, _Shared,
-                                               _LossPattern.get(), rx_evfd, stop_evfd);
-                        co_await _Stop.GetFiberCancelEvent();
-                        in_ch->ClearDirectRawRx();
-                        uint64_t one = 1;
-                        ssize_t wr = ::write(stop_evfd, &one, sizeof(one));
-                        (void)wr;
-                        dec_thread.join();
-                        ::close(stop_evfd);
-                        ::close(rx_evfd);
-                        co_return;
-                    }
-                    if (rx_evfd >= 0) ::close(rx_evfd);
-                    if (stop_evfd >= 0) ::close(stop_evfd);
-                } else {
+            if (in_ch != nullptr && out_tun != nullptr && out_tun->NativeFd() >= 0 && mode >= 3) {
+                int rx_evfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+                int stop_evfd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+                if (rx_evfd >= 0 && stop_evfd >= 0) {
                     BOOST_LOG_TRIVIAL(info) << "FecPipeline(" << this << ") mode=" << mode
-                                            << " (inline main-thread FEC decoder)";
-                    RS256::InitTables();
-                    struct InlineDecState {
-                        std::unique_ptr<FecCodec> codec;
-                        std::vector<Packet> out;
-                        std::vector<Filter*> filters;
-                        int tun_fd = -1;
-                        void Flush() {
-                            for (auto& op : out) {
-                                if (op._Length > 0) {
-                                    ssize_t wn = ::write(tun_fd, op._Data.data() + op._Offset, op._Length);
-                                    (void)wn;
-                                }
-                            }
-                            out.clear();
-                        }
-                    };
-                    auto state = std::make_shared<InlineDecState>();
-                    state->codec = FecCodec::Create(_Cfg, false, _Shared, nullptr, _LossPattern.get());
-                    state->out.reserve(64);
-                    state->filters = std::move(raw_filters);
-                    state->tun_fd = out_tun->NativeFd();
-
-                    in_ch->SetDirectRawRx([state](uint8_t* data, std::size_t len) -> bool {
-                        for (auto* f : state->filters) {
-                            f->ApplyRawSync(data, len);
-                        }
-                        Packet p(len);
-                        if (len > 0) {
-                            std::memcpy(p._Data.data() + p._Offset, data, len);
-                        }
-                        state->codec->OnPacket(std::move(p), state->out);
-                        if (!state->out.empty()) {
-                            state->Flush();
-                        }
+                                            << " (dedicated FEC decoder thread)";
+                    auto ring = std::make_shared<FecRxRing>(rx_evfd);
+                    in_ch->SetDirectRawRx([ring](uint8_t* data, std::size_t len) -> bool {
+                        ring->Push(data, len);
                         return true;
                     });
-
-                    boost::asio::steady_timer timer(_Io);
-                    while (!_Stop.IsTriggered()) {
-                        timer.expires_after(std::chrono::milliseconds(2));
-                        auto [stopped, ec] = co_await Omni::Fiber::Select(
-                            Omni::Fiber::SelectPair(_Stop.GetFiberCancelEvent(), [] {}),
-                            Omni::Fiber::SelectPair(
-                                timer.async_wait(boost::asio::bind_cancellation_slot(_Stop.AsioSlot().Slot(),
-                                                                                   Omni::Fiber::AsioUseFiber)),
-                                Omni::Fiber::AsioApply([](auto e) { return e; })));
-                        if (stopped || _Stop.IsTriggered()) {
-                            break;
-                        }
-                        state->codec->Tick(state->out);
-                        if (!state->out.empty()) {
-                            state->Flush();
-                        }
-                    }
+                    std::thread dec_thread(RunFecDecoderThread, out_tun->NativeFd(), ring,
+                                           std::move(raw_filters), _Cfg, _Shared,
+                                           _LossPattern.get(), rx_evfd, stop_evfd);
+                    co_await _Stop.GetFiberCancelEvent();
                     in_ch->ClearDirectRawRx();
+                    uint64_t one = 1;
+                    ssize_t wr = ::write(stop_evfd, &one, sizeof(one));
+                    (void)wr;
+                    dec_thread.join();
+                    ::close(stop_evfd);
+                    ::close(rx_evfd);
                     co_return;
                 }
+                if (rx_evfd >= 0) ::close(rx_evfd);
+                if (stop_evfd >= 0) ::close(stop_evfd);
+            }
+            if (_In->SupportsDirectRawRx() && out_tun != nullptr && out_tun->NativeFd() >= 0) {
+                BOOST_LOG_TRIVIAL(info) << "FecPipeline(" << this << ") mode=" << mode
+                                        << " (inline main-thread FEC decoder)";
+                RS256::InitTables();
+                struct InlineDecState {
+                    std::unique_ptr<FecCodec> codec;
+                    std::vector<Packet> out;
+                    std::vector<Filter*> filters;
+                    int tun_fd = -1;
+                    void Flush() {
+                        for (auto& op : out) {
+                            if (op._Length > 0) {
+                                ssize_t wn = ::write(tun_fd, op._Data.data() + op._Offset, op._Length);
+                                (void)wn;
+                            }
+                        }
+                        out.clear();
+                    }
+                };
+                auto state = std::make_shared<InlineDecState>();
+                state->codec = FecCodec::Create(_Cfg, false, _Shared, nullptr, _LossPattern.get());
+                state->out.reserve(64);
+                state->filters = std::move(raw_filters);
+                state->tun_fd = out_tun->NativeFd();
+
+                _In->SetDirectRawRx([state](uint8_t* data, std::size_t len) -> bool {
+                    for (auto* f : state->filters) {
+                        f->ApplyRawSync(data, len);
+                    }
+                    Packet p(len);
+                    if (len > 0) {
+                        std::memcpy(p._Data.data() + p._Offset, data, len);
+                    }
+                    state->codec->OnPacket(std::move(p), state->out);
+                    if (!state->out.empty()) {
+                        state->Flush();
+                    }
+                    return true;
+                });
+
+                boost::asio::steady_timer timer(_Io);
+                while (!_Stop.IsTriggered()) {
+                    timer.expires_after(std::chrono::milliseconds(2));
+                    auto [stopped, ec] = co_await Omni::Fiber::Select(
+                        Omni::Fiber::SelectPair(_Stop.GetFiberCancelEvent(), [] {}),
+                        Omni::Fiber::SelectPair(
+                            timer.async_wait(boost::asio::bind_cancellation_slot(_Stop.AsioSlot().Slot(),
+                                                                               Omni::Fiber::AsioUseFiber)),
+                            Omni::Fiber::AsioApply([](auto e) { return e; })));
+                    if (stopped || _Stop.IsTriggered()) {
+                        break;
+                    }
+                    state->codec->Tick(state->out);
+                    if (!state->out.empty()) {
+                        state->Flush();
+                    }
+                }
+                _In->ClearDirectRawRx();
+                co_return;
             }
         }
     }

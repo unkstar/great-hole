@@ -7,6 +7,7 @@
 #include <lua.hpp>
 
 #include "Coroutine.hpp"
+#include "EndpointFakeTcp.hpp"
 #include "EndpointTun.hpp"
 #include "EndpointTcpPool.hpp"
 #include "EndpointUdp.hpp"
@@ -64,6 +65,7 @@ constexpr const char name_fec_shared_state[] = "Hole.fec-shared-state";
 constexpr const char name_fec_pipeline[] = "Hole.fec-pipeline";
 constexpr const char name_udp_dyn_mux[] = "Hole.udp-dyn-mux";
 constexpr const char name_tcp_pool[] = "Hole.tcp-pool";
+constexpr const char name_fake_tcp[] = "Hole.fake-tcp";
 constexpr const char name_fec_stats[] = "Hole.fec-stats";
 
 template <typename T, const char N[]> static int gc(lua_State* L) {
@@ -921,6 +923,300 @@ static void tcp_pool_new(lua_State* L) {
   });
 }
 
+// =========================== fake_tcp ===========================
+static FakeTcpConfig parse_fake_tcp_config(lua_State* L, int idx) {
+  FakeTcpConfig cfg;
+  if (!lua_istable(L, idx)) {
+    throw std::runtime_error("fake_tcp: expected options table");
+  }
+
+  lua_getfield(L, idx, "tun");
+  if (lua_isstring(L, -1)) {
+    cfg.tun_name = lua_tostring(L, -1);
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "local_ip");
+  if (lua_isstring(L, -1)) {
+    cfg.local_ip = lua_tostring(L, -1);
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "local_port");
+  if (lua_isinteger(L, -1) || lua_isnumber(L, -1)) {
+    int p = static_cast<int>(lua_tointeger(L, -1));
+    if (p < 0 || p > 65535) {
+      lua_pop(L, 1);
+      throw std::runtime_error("fake_tcp: local_port out of range");
+    }
+    cfg.local_port = static_cast<uint16_t>(p);
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "cipher");
+  if (lua_isstring(L, -1)) {
+    cfg.cipher = ParseTcpPoolCipher(lua_tostring(L, -1));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "verify_checksum");
+  if (lua_isboolean(L, -1)) {
+    cfg.verify_checksum = lua_toboolean(L, -1);
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "tarpit_min_ms");
+  if (lua_isinteger(L, -1)) {
+    cfg.tarpit_min_ms = static_cast<uint32_t>(lua_tointeger(L, -1));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "tarpit_max_ms");
+  if (lua_isinteger(L, -1)) {
+    cfg.tarpit_max_ms = static_cast<uint32_t>(lua_tointeger(L, -1));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "max_tarpit_conns");
+  if (lua_isinteger(L, -1)) {
+    cfg.max_tarpit_conns = static_cast<std::size_t>(lua_tointeger(L, -1));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "replay_window_sec");
+  if (lua_isinteger(L, -1)) {
+    cfg.replay_window_sec = static_cast<uint32_t>(lua_tointeger(L, -1));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "max_server_conns");
+  if (lua_isinteger(L, -1)) {
+    cfg.max_server_conns = static_cast<std::size_t>(lua_tointeger(L, -1));
+  }
+  lua_pop(L, 1);
+
+  return cfg;
+}
+
+static FakeTcpChannelConfig parse_fake_tcp_channel_config(lua_State* L, int idx) {
+  FakeTcpChannelConfig cfg;
+  if (!lua_istable(L, idx)) {
+    return cfg;
+  }
+
+  lua_getfield(L, idx, "conns");
+  if (lua_isinteger(L, -1)) {
+    cfg.conns = static_cast<std::size_t>(lua_tointeger(L, -1));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "affinity");
+  if (lua_isstring(L, -1)) {
+    cfg.affinity = ParseTcpPoolAffinity(lua_tostring(L, -1));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "max_tx_mbps");
+  if (lua_isnumber(L, -1)) {
+    cfg.max_tx_mbps = static_cast<double>(lua_tonumber(L, -1));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "min_tx_mbps");
+  if (lua_isnumber(L, -1)) {
+    cfg.min_tx_mbps = static_cast<double>(lua_tonumber(L, -1));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "inflight_cap_bytes");
+  if (lua_isinteger(L, -1)) {
+    cfg.inflight_cap_bytes = static_cast<uint32_t>(lua_tointeger(L, -1));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "rtt_inflate_ms");
+  if (lua_isinteger(L, -1)) {
+    cfg.rtt_inflate_ms = static_cast<uint32_t>(lua_tointeger(L, -1));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "keepalive_ms");
+  if (lua_isinteger(L, -1)) {
+    cfg.keepalive_ms = static_cast<uint32_t>(lua_tointeger(L, -1));
+  }
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "timeout_ms");
+  if (lua_isinteger(L, -1)) {
+    cfg.timeout_ms = static_cast<uint32_t>(lua_tointeger(L, -1));
+  }
+  lua_pop(L, 1);
+
+  return cfg;
+}
+
+static void fake_tcp_create_channel(lua_State* L) {
+  const int top = lua_gettop(L);
+  if (top < 2 || top > 5) {
+    throw std::runtime_error("fake_tcp:create_channel: invalid number of arguments");
+  }
+
+  auto* ftcp_ud = static_cast<std::shared_ptr<FakeTcp>*>(luaL_testudata(L, 1, name_fake_tcp));
+  if (!ftcp_ud) {
+    throw std::runtime_error("fake_tcp:create_channel: self must be Hole.fake-tcp");
+  }
+  auto& ftcp = *ftcp_ud;
+  auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
+
+  size_t psk_len = 0;
+  const char* psk_ptr = lua_tolstring(L, 2, &psk_len);
+  if (!psk_ptr || psk_len < 16) {
+    throw std::runtime_error("fake_tcp:create_channel: psk must be a string of at least 16 bytes");
+  }
+
+  FakeTcpChannelConfig ch_cfg;
+  const char* single_ep_str = nullptr;
+  const char* host_str = nullptr;
+  const char* port_str = nullptr;
+
+  if (top == 3) {
+    if (lua_istable(L, 3)) {
+      ch_cfg = parse_fake_tcp_channel_config(L, 3);
+    } else if (lua_isstring(L, 3)) {
+      single_ep_str = lua_tostring(L, 3);
+    } else {
+      throw std::runtime_error("fake_tcp:create_channel: arg 3 must be endpoint string or options table");
+    }
+  } else if (top == 4) {
+    if (lua_istable(L, 4)) {
+      if (!lua_isstring(L, 3)) {
+        throw std::runtime_error("fake_tcp:create_channel: arg 3 must be endpoint string");
+      }
+      single_ep_str = lua_tostring(L, 3);
+      ch_cfg = parse_fake_tcp_channel_config(L, 4);
+    } else {
+      if (!lua_isstring(L, 3)) {
+        throw std::runtime_error("fake_tcp:create_channel: host must be string");
+      }
+      host_str = lua_tostring(L, 3);
+      port_str = lua_tostring(L, 4);
+      if (!port_str) {
+        throw std::runtime_error("fake_tcp:create_channel: port must be number or string");
+      }
+    }
+  } else if (top == 5) {
+    if (!lua_isstring(L, 3)) {
+      throw std::runtime_error("fake_tcp:create_channel: host must be string");
+    }
+    host_str = lua_tostring(L, 3);
+    port_str = lua_tostring(L, 4);
+    if (!port_str) {
+      throw std::runtime_error("fake_tcp:create_channel: port must be number or string");
+    }
+    ch_cfg = parse_fake_tcp_channel_config(L, 5);
+  }
+
+  std::vector<uint8_t> psk(reinterpret_cast<const uint8_t*>(psk_ptr),
+                           reinterpret_cast<const uint8_t*>(psk_ptr) + psk_len);
+  std::shared_ptr<ResolverEndpoint> resolver = nullptr;
+  if (single_ep_str) {
+    resolver = FindResolverEndpoint(single_ep_str, ftcp->GetResolveFor());
+  } else if (host_str && port_str) {
+    resolver = std::make_shared<ResolverCombinedEndpoint>(
+        FindResolverIp(host_str, ftcp->GetResolveFor()),
+        FindResolverPort(port_str, ftcp->GetResolveFor()));
+  }
+
+  auto ch = new (lua_newuserdata(L, sizeof(std::shared_ptr<Endpoint>))) std::shared_ptr<Endpoint>();
+  luaL_getmetatable(L, name_endpoint);
+  lua_setmetatable(L, -2);
+
+  interface.Schedule([ftcp, psk = std::move(psk), resolver = std::move(resolver), ch_cfg, ch](
+                         this auto self, lua_State* L, int nres) -> Omni::Fiber::Coroutine<int> {
+    if (resolver) {
+      *ch = co_await ftcp->CreateChannel(std::move(psk), std::move(resolver), ch_cfg);
+    } else {
+      *ch = co_await ftcp->CreateChannel(std::move(psk), ch_cfg);
+    }
+    co_return 1;
+  });
+}
+
+static void fake_tcp_stop(lua_State* L) {
+  auto* ftcp_ud = static_cast<std::shared_ptr<FakeTcp>*>(luaL_testudata(L, 1, name_fake_tcp));
+  if (!ftcp_ud) {
+    throw std::runtime_error("fake_tcp:stop: self must be Hole.fake-tcp");
+  }
+  auto ftcp = *ftcp_ud;
+  auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
+
+  interface.Schedule([ftcp](this auto self, lua_State* L, int nres) -> Omni::Fiber::Coroutine<int> {
+    co_await ftcp->Stop();
+    co_return 0;
+  });
+}
+
+static int fake_tcp_channel_stats(lua_State* L) {
+  auto& ep = *(std::shared_ptr<Endpoint>*)luaL_checkudata(L, 2, name_endpoint);
+  auto* ch = dynamic_cast<FakeTcp::Channel*>(ep.get());
+  if (!ch) {
+    return luaL_error(L, "fake_tcp:stats: endpoint is not a FakeTcp::Channel");
+  }
+  auto st = ch->GetStatsSnapshot();
+  lua_createtable(L, 0, 15);
+  auto set_int = [&](const char* k, uint64_t v) {
+    lua_pushinteger(L, static_cast<lua_Integer>(v));
+    lua_setfield(L, -2, k);
+  };
+  set_int("ready_conns", st.ready_conns);
+  set_int("tx_packets", st.tx_packets);
+  set_int("rx_packets", st.rx_packets);
+  set_int("tx_bytes", st.tx_bytes);
+  set_int("rx_bytes", st.rx_bytes);
+  set_int("ooo_direct_deliveries", st.ooo_direct_deliveries);
+  set_int("hole_patch_retransmits", st.hole_patch_retransmits);
+  set_int("rto_retransmits", st.rto_retransmits);
+  set_int("sack_acks_sent", st.sack_acks_sent);
+  set_int("aqm_drops", st.aqm_drops);
+  set_int("auth_failures", st.auth_failures);
+  set_int("reconnects", st.reconnects);
+  set_int("srtt_ms", st.srtt_ms);
+  set_int("min_rtt_ms", st.min_rtt_ms);
+  lua_pushnumber(L, st.cur_pacing_mbps);
+  lua_setfield(L, -2, "cur_pacing_mbps");
+  return 1;
+}
+
+static const struct luaL_Reg fake_tcp_metatable[] = {
+    {"__gc", safe_call<gc<FakeTcp, name_fake_tcp>>},
+    {"create_channel", safe_yield<fake_tcp_create_channel>},
+    {"stats", safe_call<fake_tcp_channel_stats>},
+    {"channel_stats", safe_call<fake_tcp_channel_stats>},
+    {"stop", safe_yield<fake_tcp_stop>},
+    {NULL, NULL}};
+
+static void fake_tcp_new(lua_State* L) {
+  auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
+  if (lua_gettop(L) != 1 || !lua_istable(L, 1)) {
+    throw std::runtime_error("fake_tcp: expected single options table argument");
+  }
+  FakeTcpConfig cfg = parse_fake_tcp_config(L, 1);
+
+  auto* ftcp = new (lua_newuserdata(L, sizeof(std::shared_ptr<FakeTcp>)))
+      std::shared_ptr<FakeTcp>(std::make_shared<FakeTcp>(interface.GetContext(), std::move(cfg)));
+
+  luaL_getmetatable(L, name_fake_tcp);
+  lua_setmetatable(L, -2);
+
+  interface.Schedule([ftcp](this auto self, lua_State* L, int nres) -> Omni::Fiber::Coroutine<int> {
+    ErrorCode err = co_await (*ftcp)->Start();
+    if (err) {
+      throw boost::system::system_error(err, "fake_tcp start error");
+    }
+    co_return 1;
+  });
+}
+
 // =========================== tun ===========================
 static void tun_new(lua_State* L) {
   auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
@@ -969,6 +1265,7 @@ static auto hole_io_object = std::to_array<const struct luaL_Reg>({
     {.name = "fec_pipeline", .func = safe_yield<fec_pipeline_new>},
     {.name = "udp_dyn_mux", .func = safe_yield<udp_dyn_mux_new>},
     {.name = "tcp_pool", .func = safe_yield<tcp_pool_new>},
+    {.name = "fake_tcp", .func = safe_yield<fake_tcp_new>},
     {.name = "fec_stats", .func = safe_call<fec_stats_new>},
     {.name = NULL, .func = NULL},
 });
@@ -1009,6 +1306,13 @@ static int hole_open(lua_State* L) {
   lua_setfield(L, -2, "__index"); /* metatable.__index = metatable */
   lua_pushlightuserdata(L, &interface);
   luaL_setfuncs(L, tcp_pool_metatable, 1);
+  lua_pop(L, 1);
+
+  luaL_newmetatable(L, name_fake_tcp);
+  lua_pushvalue(L, -1);           /* push metatable */
+  lua_setfield(L, -2, "__index"); /* metatable.__index = metatable */
+  lua_pushlightuserdata(L, &interface);
+  luaL_setfuncs(L, fake_tcp_metatable, 1);
   lua_pop(L, 1);
 
   luaL_newmetatable(L, name_endpoint);
