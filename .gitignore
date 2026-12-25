@@ -9,3 +9,6 @@
 
 /build/
 /.cache/
+/.bak-*/
+/build*/
+/great-hole-fec-*

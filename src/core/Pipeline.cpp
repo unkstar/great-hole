@@ -154,7 +154,6 @@ Omni::Fiber::Coroutine<ErrorCode> Pipeline::Start() {
 
         auto* in_tun = dynamic_cast<Tun*>(_In.get());
         auto* out_ch = dynamic_cast<UdpDynMux::Channel*>(_Out.get());
-        auto* in_ch = dynamic_cast<UdpDynMux::Channel*>(_In.get());
         auto* out_tun = dynamic_cast<Tun*>(_Out.get());
 
         const int mode = ResolveThreadMode(0, false);
@@ -172,10 +171,10 @@ Omni::Fiber::Coroutine<ErrorCode> Pipeline::Start() {
             BOOST_LOG_TRIVIAL(info) << "Pipeline(" << this << ") exited";
             co_return;
           }
-        } else if (AllowRawFastPath() && all_raw_sync && in_ch != nullptr && out_tun != nullptr && out_tun->NativeFd() >= 0) {
+        } else if (AllowRawFastPath() && all_raw_sync && _In->SupportsDirectRawRx() && out_tun != nullptr && out_tun->NativeFd() >= 0) {
           BOOST_LOG_TRIVIAL(info) << "Pipeline(" << this << ") using direct raw RX fast-path";
           int tun_fd = out_tun->NativeFd();
-          in_ch->SetDirectRawRx([tun_fd, raw_filters = std::move(raw_filters)](uint8_t* data, std::size_t len) -> bool {
+          _In->SetDirectRawRx([tun_fd, raw_filters = std::move(raw_filters)](uint8_t* data, std::size_t len) -> bool {
             for (auto* f : raw_filters) {
               f->ApplyRawSync(data, len);
             }
@@ -187,7 +186,7 @@ Omni::Fiber::Coroutine<ErrorCode> Pipeline::Start() {
             return true;
           });
           co_await _Stop.GetFiberCancelEvent();
-          in_ch->ClearDirectRawRx();
+          _In->ClearDirectRawRx();
           BOOST_LOG_TRIVIAL(info) << "Pipeline(" << this << ") exited";
           co_return;
         }

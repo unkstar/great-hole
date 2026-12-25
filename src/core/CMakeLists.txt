@@ -20,6 +20,7 @@ foreach(suffix "" "-asan")
     EndpointUdp.cpp
     EndpointUdpMux.cpp
     EndpointUdpDynMux.cpp
+    EndpointTcpPool.cpp
     FecCodec.cpp
     FecPipeline.cpp
     FecStats.cpp
@@ -46,6 +47,7 @@ foreach(suffix "" "-asan")
   target_link_libraries(${target_core} PUBLIC
     Threads::Threads
     ZLIB::ZLIB
+    OpenSSL::Crypto
     Boost::log
     Boost::program_options
     Boost::filesystem

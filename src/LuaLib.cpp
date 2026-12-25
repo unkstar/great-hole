@@ -8,6 +8,7 @@
 
 #include "Coroutine.hpp"
 #include "EndpointTun.hpp"
+#include "EndpointTcpPool.hpp"
 #include "EndpointUdp.hpp"
 #include "EndpointUdpDynMux.hpp"
 #include "EndpointUdpMux.hpp"
@@ -62,6 +63,7 @@ constexpr const char name_udp_mux_server[] = "Hole.udp-mux-server";
 constexpr const char name_fec_shared_state[] = "Hole.fec-shared-state";
 constexpr const char name_fec_pipeline[] = "Hole.fec-pipeline";
 constexpr const char name_udp_dyn_mux[] = "Hole.udp-dyn-mux";
+constexpr const char name_tcp_pool[] = "Hole.tcp-pool";
 constexpr const char name_fec_stats[] = "Hole.fec-stats";
 
 template <typename T, const char N[]> static int gc(lua_State* L) {
@@ -651,6 +653,274 @@ static void udp_dyn_mux_new(lua_State* L) {
   });
 }
 
+// =========================== tcp_pool ===========================
+static TcpPoolConfig parse_tcp_pool_config(lua_State* L, int idx) {
+  TcpPoolConfig cfg;
+  if (!lua_istable(L, idx)) return cfg;
+
+  lua_getfield(L, idx, "cipher");
+  if (lua_isstring(L, -1)) cfg.cipher = ParseTcpPoolCipher(lua_tostring(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "bbr");
+  if (lua_isboolean(L, -1)) cfg.bbr = lua_toboolean(L, -1);
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "tarpit_min_ms");
+  if (lua_isinteger(L, -1)) cfg.tarpit_min_ms = static_cast<uint32_t>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "tarpit_max_ms");
+  if (lua_isinteger(L, -1)) cfg.tarpit_max_ms = static_cast<uint32_t>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "max_tarpit_conns");
+  if (lua_isinteger(L, -1)) cfg.max_tarpit_conns = static_cast<std::size_t>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "replay_window_sec");
+  if (lua_isinteger(L, -1)) cfg.replay_window_sec = static_cast<uint32_t>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "max_server_conns");
+  if (lua_isinteger(L, -1)) cfg.max_server_conns = static_cast<std::size_t>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  return cfg;
+}
+
+static TcpPoolChannelConfig parse_tcp_pool_channel_config(lua_State* L, int idx) {
+  TcpPoolChannelConfig cfg;
+  if (!lua_istable(L, idx)) return cfg;
+
+  lua_getfield(L, idx, "conns");
+  if (lua_isinteger(L, -1)) cfg.conns = static_cast<std::size_t>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "affinity");
+  if (lua_isstring(L, -1)) cfg.affinity = ParseTcpPoolAffinity(lua_tostring(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "prio_max_unsent");
+  if (lua_isinteger(L, -1)) cfg.prio_max_unsent = static_cast<int>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "tcp_max_unsent");
+  if (lua_isinteger(L, -1)) cfg.tcp_max_unsent = static_cast<int>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "udp_max_unsent");
+  if (lua_isinteger(L, -1)) cfg.udp_max_unsent = static_cast<int>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "udp_spillover");
+  if (lua_isinteger(L, -1)) cfg.udp_spillover = static_cast<int>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "keepalive_ms");
+  if (lua_isinteger(L, -1)) cfg.keepalive_ms = static_cast<uint32_t>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "timeout_ms");
+  if (lua_isinteger(L, -1)) cfg.timeout_ms = static_cast<uint32_t>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "stall_min_ms");
+  if (lua_isinteger(L, -1)) cfg.stall_min_ms = static_cast<uint32_t>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "rotate_sec");
+  if (lua_isinteger(L, -1)) cfg.rotate_sec = static_cast<uint32_t>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "recv_buf");
+  if (lua_isinteger(L, -1)) cfg.recv_buf = static_cast<int>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  lua_getfield(L, idx, "send_buf");
+  if (lua_isinteger(L, -1)) cfg.send_buf = static_cast<int>(lua_tointeger(L, -1));
+  lua_pop(L, 1);
+
+  return cfg;
+}
+
+static void tcp_pool_create_channel(lua_State* L) {
+  auto top = lua_gettop(L);
+  if (top < 2 || top > 5) {
+    throw std::runtime_error("tcp_pool:create_channel: invalid number of arguments");
+  }
+
+  auto& pool = *(std::shared_ptr<TcpPool>*)luaL_checkudata(L, 1, name_tcp_pool);
+  auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
+
+  size_t psk_len = 0;
+  const char* psk_ptr = luaL_checklstring(L, 2, &psk_len);
+  if (psk_len < 16) {
+    throw std::runtime_error("tcp_pool:create_channel: psk must be at least 16 bytes");
+  }
+  std::vector<uint8_t> psk(reinterpret_cast<const uint8_t*>(psk_ptr),
+                           reinterpret_cast<const uint8_t*>(psk_ptr) + psk_len);
+
+  std::shared_ptr<ResolverEndpoint> resolver = nullptr;
+  TcpPoolChannelConfig ch_cfg;
+
+  if (top == 3) {
+    if (lua_istable(L, 3)) {
+      ch_cfg = parse_tcp_pool_channel_config(L, 3);
+    } else {
+      auto input = luaL_checkstring(L, 3);
+      resolver = FindResolverEndpoint(input, pool->GetResolveFor());
+    }
+  } else if (top == 4) {
+    if (lua_istable(L, 4)) {
+      auto input = luaL_checkstring(L, 3);
+      resolver = FindResolverEndpoint(input, pool->GetResolveFor());
+      ch_cfg = parse_tcp_pool_channel_config(L, 4);
+    } else {
+      auto host = luaL_checkstring(L, 3);
+      luaL_checkany(L, 4);
+      auto port = lua_tostring(L, 4);
+      if (!port) {
+        throw std::runtime_error("tcp_pool:create_channel: port must be a number or string");
+      }
+      resolver = std::make_shared<ResolverCombinedEndpoint>(FindResolverIp(host, pool->GetResolveFor()),
+                                                            FindResolverPort(port, pool->GetResolveFor()));
+    }
+  } else if (top == 5) {
+    auto host = luaL_checkstring(L, 3);
+    luaL_checkany(L, 4);
+    auto port = lua_tostring(L, 4);
+    if (!port) {
+      throw std::runtime_error("tcp_pool:create_channel: port must be a number or string");
+    }
+    resolver = std::make_shared<ResolverCombinedEndpoint>(FindResolverIp(host, pool->GetResolveFor()),
+                                                          FindResolverPort(port, pool->GetResolveFor()));
+    ch_cfg = parse_tcp_pool_channel_config(L, 5);
+  }
+
+  auto ch = new (lua_newuserdata(L, sizeof(std::shared_ptr<Endpoint>))) std::shared_ptr<Endpoint>();
+  luaL_getmetatable(L, name_endpoint);
+  lua_setmetatable(L, -2);
+
+  interface.Schedule([pool, psk = std::move(psk), resolver = std::move(resolver), ch_cfg, ch](
+                         this auto self, lua_State* L, int nres) -> Omni::Fiber::Coroutine<int> {
+    if (resolver) {
+      *ch = co_await pool->CreateChannel(std::move(psk), std::move(resolver), ch_cfg);
+    } else {
+      *ch = co_await pool->CreateChannel(std::move(psk), ch_cfg);
+    }
+    co_return 1;
+  });
+}
+
+static void tcp_pool_stop(lua_State* L) {
+  auto& pool = *(std::shared_ptr<TcpPool>*)luaL_checkudata(L, 1, name_tcp_pool);
+  auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
+
+  interface.Schedule([pool](this auto self, lua_State* L, int nres) -> Omni::Fiber::Coroutine<int> {
+    co_await pool->Stop();
+    co_return 0;
+  });
+}
+
+static int tcp_pool_channel_stats(lua_State* L) {
+  auto& ep = *(std::shared_ptr<Endpoint>*)luaL_checkudata(L, 2, name_endpoint);
+  auto* ch = dynamic_cast<TcpPool::Channel*>(ep.get());
+  if (!ch) {
+    return luaL_error(L, "tcp_pool:channel_stats: endpoint is not a TcpPool::Channel");
+  }
+  auto st = ch->GetStatsSnapshot();
+  lua_createtable(L, 0, 14);
+  auto set_int = [&](const char* k, uint64_t v) {
+    lua_pushinteger(L, static_cast<lua_Integer>(v));
+    lua_setfield(L, -2, k);
+  };
+  set_int("ready_conns", st.ready_conns);
+  set_int("tx_packets", st.tx_packets);
+  set_int("rx_packets", st.rx_packets);
+  set_int("tx_bytes", st.tx_bytes);
+  set_int("rx_bytes", st.rx_bytes);
+  set_int("tx_records", st.tx_records);
+  set_int("rx_records", st.rx_records);
+  set_int("aqm_drops_tcp", st.aqm_drops_tcp);
+  set_int("aqm_drops_udp", st.aqm_drops_udp);
+  set_int("auth_failures", st.auth_failures);
+  set_int("tarpit_activations", st.tarpit_activations);
+  set_int("reconnects", st.reconnects);
+  set_int("min_rtt_us", st.min_rtt_us);
+  set_int("max_rtt_us", st.max_rtt_us);
+  return 1;
+}
+
+static const struct luaL_Reg tcp_pool_metatable[] = {
+    {"__gc", safe_call<gc<TcpPool, name_tcp_pool>>},
+    {"create_channel", safe_yield<tcp_pool_create_channel>},
+    {"channel_stats", safe_call<tcp_pool_channel_stats>},
+    {"stop", safe_yield<tcp_pool_stop>},
+    {NULL, NULL}};
+
+static void tcp_pool_new(lua_State* L) {
+  auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
+  const int top = lua_gettop(L);
+
+  TcpPoolConfig cfg;
+  std::optional<boost::asio::ip::tcp::endpoint> bind_ep;
+
+  if (top == 0) {
+    // Client-only pool with defaults
+  } else if (top == 1 && lua_istable(L, 1)) {
+    cfg = parse_tcp_pool_config(L, 1);
+  } else if (top >= 1 && top <= 2) {
+    if (lua_isinteger(L, 1) || lua_isnumber(L, 1)) {
+      int port = static_cast<int>(lua_tointeger(L, 1));
+      if (port < 0 || port > 65535) {
+        throw std::runtime_error("tcp_pool: port out of range");
+      }
+      bind_ep = boost::asio::ip::tcp::endpoint(boost::asio::ip::tcp::v6(), static_cast<uint16_t>(port));
+    } else if (lua_isstring(L, 1)) {
+      std::string s = lua_tostring(L, 1);
+      auto pos = s.rfind(':');
+      if (pos == std::string::npos) {
+        throw std::runtime_error("tcp_pool: bind string must be 'host:port'");
+      }
+      std::string host = s.substr(0, pos);
+      if (!host.empty() && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+      }
+      int port = std::stoi(s.substr(pos + 1));
+      auto addr = boost::asio::ip::make_address(host);
+      bind_ep = boost::asio::ip::tcp::endpoint(addr, static_cast<uint16_t>(port));
+    } else {
+      throw std::runtime_error("tcp_pool: first argument must be port, 'host:port', or options table");
+    }
+    if (top == 2) {
+      cfg = parse_tcp_pool_config(L, 2);
+    }
+  } else {
+    throw std::runtime_error("tcp_pool: too many arguments");
+  }
+
+  std::shared_ptr<TcpPool>* pool;
+  if (bind_ep.has_value()) {
+    pool = new (lua_newuserdata(L, sizeof(std::shared_ptr<TcpPool>)))
+        std::shared_ptr<TcpPool>(std::make_shared<TcpPool>(interface.GetContext(), *bind_ep, cfg));
+  } else {
+    pool = new (lua_newuserdata(L, sizeof(std::shared_ptr<TcpPool>)))
+        std::shared_ptr<TcpPool>(std::make_shared<TcpPool>(interface.GetContext(), cfg));
+  }
+
+  luaL_getmetatable(L, name_tcp_pool);
+  lua_setmetatable(L, -2);
+
+  interface.Schedule([pool](this auto self, lua_State* L, int nres) -> Omni::Fiber::Coroutine<int> {
+    ErrorCode err = co_await (*pool)->Start();
+    if (err) {
+      throw boost::system::system_error(err, "tcp_pool start error");
+    }
+    co_return 1;
+  });
+}
+
 // =========================== tun ===========================
 static void tun_new(lua_State* L) {
   auto& interface = *(LuaInterface*)lua_touserdata(L, lua_upvalueindex(1));
@@ -698,6 +968,7 @@ static auto hole_io_object = std::to_array<const struct luaL_Reg>({
     {.name = "fec_shared_state", .func = safe_yield<fec_shared_state_new>},
     {.name = "fec_pipeline", .func = safe_yield<fec_pipeline_new>},
     {.name = "udp_dyn_mux", .func = safe_yield<udp_dyn_mux_new>},
+    {.name = "tcp_pool", .func = safe_yield<tcp_pool_new>},
     {.name = "fec_stats", .func = safe_call<fec_stats_new>},
     {.name = NULL, .func = NULL},
 });
@@ -731,6 +1002,13 @@ static int hole_open(lua_State* L) {
   lua_setfield(L, -2, "__index"); /* metatable.__index = metatable */
   lua_pushlightuserdata(L, &interface);
   luaL_setfuncs(L, udp_dyn_mux_metatable, 1);
+  lua_pop(L, 1);
+
+  luaL_newmetatable(L, name_tcp_pool);
+  lua_pushvalue(L, -1);           /* push metatable */
+  lua_setfield(L, -2, "__index"); /* metatable.__index = metatable */
+  lua_pushlightuserdata(L, &interface);
+  luaL_setfuncs(L, tcp_pool_metatable, 1);
   lua_pop(L, 1);
 
   luaL_newmetatable(L, name_endpoint);

@@ -9,7 +9,6 @@ if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
   message(FATAL_ERROR "great-hole requires Clang compiler. Current: ${CMAKE_CXX_COMPILER_ID} (${CMAKE_CXX_COMPILER})")
 endif()
 
-# set(GREAT_HOLE_PROJECT_ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 set(CMAKE_THREAD_LIBS_INIT "-lpthread")
 
 if(POLICY CMP0167)
@@ -19,6 +18,7 @@ endif()
 # Dependencies
 find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)
+find_package(OpenSSL REQUIRED)
 find_package(Boost REQUIRED COMPONENTS log program_options)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LUA REQUIRED IMPORTED_TARGET lua-5.4)
@@ -26,7 +26,6 @@ pkg_check_modules(LUA REQUIRED IMPORTED_TARGET lua-5.4)
 enable_testing()
 find_package(GTest REQUIRED)
 
-# add_compile_options("-fdebug-prefix-map=${GREAT_HOLE_PROJECT_ROOT}=.")
 set(OMNIFIBER_INTERNAL ON CACHE BOOL "" FORCE)
 
 add_subdirectory(libs/omni-fiber)

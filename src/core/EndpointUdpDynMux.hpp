@@ -123,8 +123,9 @@ public:
 
   int UdpNativeFd() const noexcept { return _Parent.NativeFd(); }
   bool ReadFastTxTarget(FastTxTarget& out) const noexcept;
-  void SetDirectRawRx(RawRxFn fn) { _DirectRawRx = std::move(fn); }
-  void ClearDirectRawRx() { _DirectRawRx = nullptr; }
+  bool SupportsDirectRawRx() const noexcept override { return true; }
+  void SetDirectRawRx(RawRxFn fn) override { _DirectRawRx = std::move(fn); }
+  void ClearDirectRawRx() override { _DirectRawRx = nullptr; }
   bool HasDirectRawRx() const noexcept { return static_cast<bool>(_DirectRawRx); }
 
   void SetStats(FecStats* stats) { _Stats = stats; }

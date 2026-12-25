@@ -66,6 +66,38 @@ p_dec:stop(); p_enc:stop(); t:stop(); c:stop(); u:stop()
 
 > 两端固定公网 IP 时优先用 `hole.udp` 直连(更简单、少一层协商);`udp_dyn_mux` 用于需要对端感知/NAT 场景。
 
+### 2.2b `hole.tcp_pool([port,] [cfg])` — 多连接内核 BBR TCP 池(OpenSSL AEAD + 抗探测 Tarpit)
+
+当路径上游对入站 UDP 实施突发限速/清洗、或状态防火墙拦截无状态假 TCP 时,使用多条真实内核 BBR TCP 长连接承载 L3 TUN 流量:
+
+- **服务端**:`pool = hole.tcp_pool(port, { cipher = "aes-256-gcm", bbr = true })`,支持**单 TCP 端口按不同 PSK 自动分流多个 `Channel`**;非法握手或主动探测(如 HTTP 请求/错误 PSK)自动进入有界静默 Tarpit(`tarpit_min_ms`~`tarpit_max_ms`,默认 3~10s)挂起吸干,不立即返回特征 RST。
+- **客户端**:`pool = hole.tcp_pool({ cipher = "aes-256-gcm", bbr = true })`,通过 `pool:create_channel(psk, host, port, opts)` 维持 `conns`(默认 8)条并行 BBR 长连接,断流毫秒级自动重连。
+- **密码学与帧格式**:基于 OpenSSL `libcrypto`(`aes-256-gcm` / `chacha20-poly1305` / `none`),随机填充的 HMAC-SHA256 双向挑战认证(`±300s` 时间窗 + 512 槽 Nonce 防重放)+ RFC 5869 HKDF-SHA256 派生双向会话密钥 + TLS 1.3 ApplicationData(`0x17 0x03 0x03`)Super-Record 多包聚合封装。
+- **五元组流亲和与三级 AQM**:`affinity = "5tuple"` 将单条内层 TCP/UDP 流固定到单条外层连接(彻底避免跨连接乱序假重传),配合 `SIOCOUTQNSD` 三级队列阈值(`prio_max_unsent` / `tcp_max_unsent` / `udp_max_unsent` + `udp_spillover`)防止大突发 UDP 撑爆外层连接队列。
+
+```lua
+-- 服务端示例
+local pool = hole.tcp_pool(24433, { cipher = "aes-256-gcm", bbr = true })
+local ch = pool:create_channel("<至少16字节高熵PSK>", {
+    affinity = "5tuple",
+    prio_max_unsent = 7340032,
+    tcp_max_unsent  = 6815744,
+    udp_max_unsent  = 1572864,
+    udp_spillover   = 1310720,
+})
+local t = hole.tun("tun-pool0")
+local p_tx = hole.pipeline(t, ch)
+local p_rx = hole.pipeline(ch, t)
+hole.wait_for_exit()
+p_rx:stop(); p_tx:stop(); t:stop(); ch:stop(); pool:stop()
+
+-- 客户端示例(将 create_channel 改为指定对端地址与连接数):
+-- local pool = hole.tcp_pool({ cipher = "aes-256-gcm", bbr = true })
+-- local ch = pool:create_channel("<同上PSK>", "203.0.113.5", 24433, { conns = 8, affinity = "5tuple" })
+```
+
+可通过 `ch:channel_stats()` 读取运行时指标表(`tx_packets`、`rx_packets`、`tx_records`、`rx_records`、`aqm_drops_tcp`、`aqm_drops_udp`、`auth_failures`、`tarpit_activations`、`reconnects`、`ready_conns`、`min_rtt_us`、`max_rtt_us`)。
+
 ### 2.3 `hole.udp_mux_server(port)` / `hole.tun(name)`
 
 - `udp_mux_server`:老式多路复用服务端(按 PSK 建通道),一般用 `udp_dyn_mux` 替代。
@@ -258,7 +290,7 @@ local st = hole.fec_stats({
 ### 7.1 编译
 
 ```bash
-# 依赖: Clang >= 16 (C++23) + Boost >= 1.80 + CMake
+# 依赖: Clang >= 16 (C++23) + Boost >= 1.80 + OpenSSL >= 3.0 (libssl-dev) + Lua 5.4 + CMake
 cmake -DCMAKE_BUILD_TYPE=Release -B build   # 必须显式 Release!
 cmake --build build -j$(nproc)
 ```
