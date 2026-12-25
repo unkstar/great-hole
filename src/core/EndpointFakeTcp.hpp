@@ -221,6 +221,8 @@ private:
 
   std::vector<std::shared_ptr<ConnState>> _Conns;
   std::size_t _TxRrCursor = 0;
+  std::size_t _FecPrimaryCursor = 0;
+  uint32_t _FecStripePkts = 0;
 
   // Outbound inner packets waiting for token-bucket pacing or inflight_cap headroom
   std::deque<std::vector<uint8_t>> _AppTxQueue;

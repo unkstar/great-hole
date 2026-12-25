@@ -770,6 +770,25 @@ TEST(FakeTcpTest, FiveTupleAffinityPinsInnerTcpAndMicrosecondPacingTimerDrainsBu
     EXPECT_DOUBLE_EQ(cli_ch->GetStatsSnapshot().cur_pacing_mbps, 200.0);
     EXPECT_EQ(conntrack.invalid_packets, 0u);
 
+    // 4) Even with zero inflight spillover (small 220B frames sent in paced micro-batches),
+    //    512-packet stripe rotation MUST distribute non-IP FEC frames across ALL 4 outer TCP connections!
+    c2s_data_outer_ports.clear();
+    for (uint32_t batch = 0; batch < 22; ++batch) {
+      for (uint32_t j = 0; j < 100; ++j) {
+        Packet p(220);
+        uint8_t* b = p.Data().data();
+        std::memset(b, 0xDD, 220);
+        b[0] = 0x83;
+        WriteU32BE(b + 4, batch * 100 + j);
+        EXPECT_FALSE(co_await cli_ch->Write(p, cancel));
+      }
+      timer.expires_after(std::chrono::milliseconds(4));
+      co_await timer.async_wait(Omni::Fiber::AsioUseFiber);
+    }
+    EXPECT_EQ(c2s_data_outer_ports.size(), 4u);
+    EXPECT_EQ(srv_ch->GetStatsSnapshot().rx_packets, 2600u);
+    EXPECT_EQ(conntrack.invalid_packets, 0u);
+
     co_await client->Stop();
     co_await server->Stop();
     co_await current.WaitAll();

@@ -1890,10 +1890,15 @@ FakeTcp::ConnState* FakeTcp::Channel::SelectTxConn(std::span<const uint8_t> payl
   }
 
   // Non-IP frames (e.g., FecPipeline RS stream with global monotonic _SrcSeq):
-  // Pin to primary ready connection while inflight <= ~3 MB (preserving strict FIFO order & 0 fake loss on clean links),
-  // and spill over across standby connections under heavy loss so conntrack window headroom scales across all conns.
+  // Rotate active primary connection every 512 packets (~720 KB / ~33 ms @ 175 Mbps) across all ready connections.
+  // Within each 512-packet stripe, 99.8% of packets stay strictly FIFO on one 5-tuple (0 ECMP reorder / 0 fake RS loss),
+  // and 7 other connections (~230 ms > 3.5x RTT) drain inflight to 0 before the next cycle while spreading 1-sec PPS 1/N.
+  if (++_FecStripePkts >= 512) {
+    _FecStripePkts = 0;
+    _FecPrimaryCursor = (_FecPrimaryCursor + 1) % ready.size();
+  }
   const uint32_t fec_spill = std::min<uint32_t>((_Cfg.inflight_cap_bytes * 3u) / 8u, kFecSpilloverBytes);
-  ConnState* primary = ready[0];
+  ConnState* primary = ready[_FecPrimaryCursor % ready.size()];
   if (has_headroom(primary) && primary->inflight_bytes <= fec_spill) {
     return primary;
   }
