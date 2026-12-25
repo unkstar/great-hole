@@ -393,7 +393,10 @@ void RsCodec::EncodePacket(Packet&& p, std::vector<Packet>& out) {
         if (_Stats) _Stats->EncSmall();
         MaybeUpdateOverheadCtrl(now);
         float adaptive_ratio = _Cfg.repeat_ratio;
-        if (_OverheadCtrl) {
+        if (_Cfg.loss_deadband >= 0.0f && _Shared &&
+            _Shared->peer_loss_rate <= _Cfg.loss_deadband) {
+            adaptive_ratio = _Cfg.repeat_ratio_min;
+        } else if (_OverheadCtrl) {
             float oh = std::clamp(_OverheadCtrl->GetOverhead(), _Cfg.overhead, _Cfg.max_overhead);
             const float p_eff = _OverheadCtrl->GetEffectiveLoss();
             if (p_eff > 0.001f) {
@@ -686,9 +689,10 @@ void RsCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
         const uint32_t sseq = seq & kSmallSeqMask;
         const uint32_t copy_idx = (seq >> 20) & 0xFu;
 
-        // 64-packet modular bitmap dedup on 20-bit sseq:
-        // handles reordered copies cleanly, never drops identical consecutive payloads,
-        // and resyncs immediately if the remote peer restarts with a reset sequence counter.
+        // 512-packet modular ring bitmap dedup on 20-bit sseq:
+        // handles reordered/paced copies across high-rate TCP ACK bursts (>5000 small pkts/s),
+        // never drops identical consecutive payloads, and resyncs cleanly on genuine peer restart
+        // without ever false-resyncing on late redundant copies (copy_idx > 0).
         bool is_dup = false;
         const bool idle_resync =
             _SmallInit &&
@@ -697,60 +701,65 @@ void RsCodec::DecodePacket(Packet&& p, std::vector<Packet>& out) {
         if (!_SmallInit || idle_resync) {
             _SmallInit = true;
             _SmallMaxSeq = sseq;
-            _SmallSeenMask = 1ULL;
-            _SmallCopy0Mask = (copy_idx == 0) ? 1ULL : 0ULL;
-            _SmallConsecStale = 0;
+            _SmallSeenBits.fill(0);
+            _SmallCopy0Bits.fill(0);
+            SetSmallSeen(sseq);
+            if (copy_idx == 0) SetSmallCopy0(sseq);
         } else {
             const int32_t diff = SeqDiff20(sseq, _SmallMaxSeq);
             if (diff > 0) {
-                _SmallConsecStale = 0;
-                if (diff >= 64) {
-                    // Flush fallback small-packet copy-0 accounting on jump
-                    if (diff < 2048) {
-                        for (int b = 0; b < 64; b++) {
-                            if ((_SmallSeenMask & (1ULL << b)) != 0) {
+                if (static_cast<uint32_t>(diff) >= kSmallWin) {
+                    // Flush fallback small-packet copy-0 accounting on forward jump
+                    if (diff < 4096) {
+                        for (size_t w = 0; w < _SmallSeenBits.size(); ++w) {
+                            uint64_t seen = _SmallSeenBits[w];
+                            const uint64_t c0 = _SmallCopy0Bits[w];
+                            while (seen != 0) {
+                                const int b = std::countr_zero(seen);
                                 _SmallWinTotal++;
-                                if ((_SmallCopy0Mask & (1ULL << b)) == 0) _SmallWinLost++;
+                                if ((c0 & (uint64_t{1} << b)) == 0) _SmallWinLost++;
+                                seen &= (seen - 1);
                             }
                         }
                     }
                     _SmallMaxSeq = sseq;
-                    _SmallSeenMask = 1ULL;
-                    _SmallCopy0Mask = (copy_idx == 0) ? 1ULL : 0ULL;
+                    _SmallSeenBits.fill(0);
+                    _SmallCopy0Bits.fill(0);
+                    SetSmallSeen(sseq);
+                    if (copy_idx == 0) SetSmallCopy0(sseq);
                 } else {
-                    // Account for bits shifting out of the 64-entry window
-                    for (int shift = 64 - diff; shift < 64; shift++) {
-                        if ((_SmallSeenMask & (1ULL << shift)) != 0) {
+                    // Account for slots evicted from the 512-entry modular ring before reusing them
+                    for (uint32_t step = 1; step <= static_cast<uint32_t>(diff); ++step) {
+                        const uint32_t s = (_SmallMaxSeq + step) & kSmallSeqMask;
+                        if (GetSmallSeen(s)) {
                             _SmallWinTotal++;
-                            if ((_SmallCopy0Mask & (1ULL << shift)) == 0) _SmallWinLost++;
+                            if (!GetSmallCopy0(s)) _SmallWinLost++;
                         }
+                        ClearSmallSlot(s);
                     }
-                    _SmallSeenMask <<= diff;
-                    _SmallCopy0Mask <<= diff;
                     _SmallMaxSeq = sseq;
-                    _SmallSeenMask |= 1ULL;
-                    if (copy_idx == 0) _SmallCopy0Mask |= 1ULL;
+                    SetSmallSeen(sseq);
+                    if (copy_idx == 0) SetSmallCopy0(sseq);
                 }
             } else {
                 const uint32_t age = static_cast<uint32_t>(-diff);
-                if (age < 64) {
-                    _SmallConsecStale = 0;
-                    const uint64_t bit = uint64_t{1} << age;
-                    if (copy_idx == 0) _SmallCopy0Mask |= bit;
-                    if ((_SmallSeenMask & bit) != 0) {
+                if (age < kSmallWin) {
+                    if (copy_idx == 0) SetSmallCopy0(sseq);
+                    if (GetSmallSeen(sseq)) {
                         is_dup = true;
                     } else {
-                        _SmallSeenMask |= bit;
+                        SetSmallSeen(sseq);
                     }
                 } else {
-                    // Far behind current window: either an isolated stale duplicate or a peer restart!
-                    // Resync immediately on huge backward jump (>=256) or 3 consecutive stale packets.
-                    _SmallConsecStale++;
-                    if (age >= 256 || _SmallConsecStale >= 3) {
+                    // Outside 512-packet window:
+                    // - copy_idx == 0 or huge backward jump (>= 4096): peer restarted with reset counter -> resync immediately.
+                    // - copy_idx > 0 with 512 <= age < 4096: stale redundant copy drained after a massive burst -> suppress!
+                    if (copy_idx == 0 || age >= 4096) {
                         _SmallMaxSeq = sseq;
-                        _SmallSeenMask = 1ULL;
-                        _SmallCopy0Mask = (copy_idx == 0) ? 1ULL : 0ULL;
-                        _SmallConsecStale = 0;
+                        _SmallSeenBits.fill(0);
+                        _SmallCopy0Bits.fill(0);
+                        SetSmallSeen(sseq);
+                        if (copy_idx == 0) SetSmallCopy0(sseq);
                     } else {
                         is_dup = true;
                     }

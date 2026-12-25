@@ -47,6 +47,7 @@ private:
     // Raw wire loss sliding bitmap (256-shard ring with 32-shard reorder grace)
     static constexpr uint32_t kWireWin = 256;
     static constexpr uint32_t kWireGrace = 32;
+    static constexpr uint32_t kSmallWin = 512;           // power-of-2 small-packet dedup window
 
     struct InterleaveLane {
         std::vector<Packet> batch;
@@ -142,12 +143,11 @@ private:
     uint32_t _WinBurstCount = 0;
     uint32_t _WinMaxBurst = 0;
 
-    // Small-packet 64-entry bitmap dedup + fallback copy-0 loss tracking
+    // Small-packet 512-entry modular ring bitmap dedup + fallback copy-0 loss tracking
     uint32_t _SmallMaxSeq = 0;
-    uint64_t _SmallSeenMask = 0;
-    uint64_t _SmallCopy0Mask = 0;
+    std::array<uint64_t, kSmallWin / 64> _SmallSeenBits{};
+    std::array<uint64_t, kSmallWin / 64> _SmallCopy0Bits{};
     bool _SmallInit = false;
-    uint32_t _SmallConsecStale = 0;
     std::chrono::steady_clock::time_point _SmallLastTime{};
     uint32_t _SmallWinTotal = 0;
     uint32_t _SmallWinLost = 0;
@@ -174,6 +174,29 @@ private:
     inline void ClearWireBit(uint32_t seq) {
         const uint32_t idx = seq & (kWireWin - 1);
         _WireRxBits[idx >> 6] &= ~(uint64_t{1} << (idx & 63));
+    }
+
+    inline bool GetSmallSeen(uint32_t sseq) const {
+        const uint32_t idx = sseq & (kSmallWin - 1);
+        return (_SmallSeenBits[idx >> 6] & (uint64_t{1} << (idx & 63))) != 0;
+    }
+    inline void SetSmallSeen(uint32_t sseq) {
+        const uint32_t idx = sseq & (kSmallWin - 1);
+        _SmallSeenBits[idx >> 6] |= (uint64_t{1} << (idx & 63));
+    }
+    inline bool GetSmallCopy0(uint32_t sseq) const {
+        const uint32_t idx = sseq & (kSmallWin - 1);
+        return (_SmallCopy0Bits[idx >> 6] & (uint64_t{1} << (idx & 63))) != 0;
+    }
+    inline void SetSmallCopy0(uint32_t sseq) {
+        const uint32_t idx = sseq & (kSmallWin - 1);
+        _SmallCopy0Bits[idx >> 6] |= (uint64_t{1} << (idx & 63));
+    }
+    inline void ClearSmallSlot(uint32_t sseq) {
+        const uint32_t idx = sseq & (kSmallWin - 1);
+        const uint64_t mask = ~(uint64_t{1} << (idx & 63));
+        _SmallSeenBits[idx >> 6] &= mask;
+        _SmallCopy0Bits[idx >> 6] &= mask;
     }
 
     uint8_t BuildFlags() const;

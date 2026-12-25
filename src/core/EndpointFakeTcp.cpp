@@ -472,6 +472,8 @@ Omni::Fiber::Coroutine<ErrorCode> FakeTcp::DoStart() {
     ::close(fd);
     co_return ErrorCode(err, boost::system::system_category());
   }
+  int sndbuf = 8 * 1024 * 1024;
+  (void)::ioctl(fd, TUNSETSNDBUF, &sndbuf);
   _TunDesc.assign(fd);
   _TunDesc.non_blocking(true);
   _TunFd = fd;
@@ -613,7 +615,7 @@ Omni::Fiber::Coroutine<void> FakeTcp::TunReadLoop() {
   boost::asio::steady_timer yield_timer(_Io);
   while (!_Service.value()._Stop.IsTriggered() && _TunFd >= 0 && _TunDesc.is_open()) {
     std::size_t batch = 0;
-    while (batch < 64) {
+    while (batch < 256) {
       ssize_t n = ::read(_TunFd, buf.data(), buf.size());
       if (n > 0) {
         HandleIncomingWirePacket(std::span<const uint8_t>(buf.data(), static_cast<std::size_t>(n)));
@@ -624,7 +626,7 @@ Omni::Fiber::Coroutine<void> FakeTcp::TunReadLoop() {
         break;
       }
     }
-    if (batch == 64) {
+    if (batch == 256) {
       // Yield briefly to io_context so microsecond pacing timers and inner TUN reads stay interleaved
       yield_timer.expires_after(std::chrono::microseconds(0));
       co_await yield_timer.async_wait(Omni::Fiber::AsioUseFiber);

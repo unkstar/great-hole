@@ -15,7 +15,7 @@ Tun::Tun(boost::asio::io_context& io_context, std::string const& name) : _TunFil
 std::string Tun::GetName() const { return "Tun:" + _Name; }
 
 Omni::Fiber::Coroutine<ErrorCode> Tun::DoStart() {
-  int fd = ::open("/dev/net/tun", O_RDWR);
+  int fd = ::open("/dev/net/tun", O_RDWR | O_CLOEXEC);
   if (fd < 0) {
     co_return ErrorCode(errno, system_category());
   }
@@ -25,9 +25,12 @@ Omni::Fiber::Coroutine<ErrorCode> Tun::DoStart() {
   strncpy(ifr.ifr_name, _Name.c_str(), IFNAMSIZ);
   ifr.ifr_flags = IFF_TUN | IFF_NO_PI;
   if (::ioctl(fd, TUNSETIFF, (void*)&ifr) < 0) {
+    const int err = errno;
     ::close(fd);
-    co_return ErrorCode(errno, system_category());
+    co_return ErrorCode(err, system_category());
   }
+  int sndbuf = 8 * 1024 * 1024;
+  (void)::ioctl(fd, TUNSETSNDBUF, &sndbuf);
 
   _TunFileDescriptor.assign(fd);
   _TunFileDescriptor.non_blocking(true);

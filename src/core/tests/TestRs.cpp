@@ -744,4 +744,91 @@ TEST(RsCodecTest, PeerRestartBackwardSeqResyncsSmallAndSourcePackets) {
   EXPECT_EQ(decoded.size(), 20u); // ALL 20 new source shards delivered cleanly after resync!
 }
 
+TEST(RsCodecTest, SmallPacket512WindowDeduplicatesAcrossHighRateBurst) {
+  // Verifies that delayed redundant small-packet copies (e.g., 84B ICMP pings paced behind
+  // hundreds of 52B TCP ACKs) are 100% deduplicated across up to 511 intervening small packets,
+  // AND that a batch of >3 stale copy_idx>0 packets beyond 512 never triggers a false resync.
+  gh::FecConfig cfg;
+  cfg.symbol_size = 600;
+  cfg.overhead = 0.20f;
+  cfg.max_overhead = 0.50f;
+  cfg.repeat_ratio = 1.0f;
+  cfg.repeat_ratio_min = 1.0f;
+  cfg.repeat_ratio_max = 2.0f;
+
+  gh::RsCodec enc2(cfg, true, nullptr, nullptr, nullptr);
+  gh::RsCodec dec2(cfg, false, nullptr, nullptr, nullptr);
+  std::vector<gh::Packet> decoded;
+  std::vector<gh::Packet> delayed_copies;
+  std::vector<gh::Packet> very_stale_copies;
+
+  for (uint32_t i = 0; i < 650; ++i) {
+    if (i == 290) {
+      // Expire earlier queued copies (> 120ms max_age_ms) in one tick so the queue holds fresh i >= 290 copies
+      std::this_thread::sleep_for(std::chrono::milliseconds(130));
+      std::vector<gh::Packet> discard;
+      enc2.Tick(discard);
+    }
+    std::vector<gh::Packet> wire;
+    enc2.OnPacket(MakePacket(MakePayload(84, 20000 + i)), wire);
+    // Drop copy 0 of i == 295 to verify recovery across 354 intervening small packets!
+    if (i != 295) {
+      dec2.OnPacket(std::move(wire[0]), decoded);
+    }
+    if (i < 16) {
+      DrainRepairs(enc2, wire, 1, 3);
+      if (wire.size() >= 2) very_stale_copies.push_back(std::move(wire[1])); // sseq 1..16 (age ~634..649 at end)
+    } else if (i >= 290 && i < 310) {
+      DrainRepairs(enc2, wire, 1, 3);
+      if (wire.size() >= 2) delayed_copies.push_back(std::move(wire[1]));    // sseq 291..310 (age ~340..359 at end)
+    }
+  }
+  ASSERT_EQ(decoded.size(), 649u); // 650 - 1 dropped (i == 295)
+  ASSERT_EQ(delayed_copies.size(), 20u);
+  ASSERT_EQ(very_stale_copies.size(), 16u);
+
+  // 1) Feed 20 delayed copy_idx=1 copies with age ~340..359 (> old 64/256 limit, < 512 window):
+  //    recovers i == 295 once and deduplicates all 19 already-seen packets (0 duplicates)!
+  for (auto& cp : delayed_copies) {
+    dec2.OnPacket(std::move(cp), decoded);
+  }
+  EXPECT_EQ(decoded.size(), 650u);
+
+  // 2) Feed 16 consecutive very stale copy_idx=1 copies with sseq 1..16 & age ~640 (> 512 window):
+  //    must NOT trigger false peer-restart resync and must emit 0 duplicates!
+  for (auto& cp : very_stale_copies) {
+    dec2.OnPacket(std::move(cp), decoded);
+  }
+  EXPECT_EQ(decoded.size(), 650u);
+}
+
+TEST(RsCodecTest, ExplicitLossDeadbandSuppressesSmallPacketExtraCopiesWhenMinZero) {
+  gh::FecConfig cfg;
+  cfg.symbol_size = 1382;
+  cfg.overhead = 0.04f;
+  cfg.max_overhead = 0.50f;
+  cfg.loss_deadband = 0.004f;
+  cfg.repeat_ratio = 0.0f;
+  cfg.repeat_ratio_min = 0.0f;
+  cfg.repeat_ratio_max = 2.5f;
+
+  auto shared = std::make_shared<gh::FecSharedState>();
+  shared->peer_loss_rate = 0.001f; // 0.1% <= 0.4% deadband
+  auto ctrl = gh::AdaptiveOverhead::Create(6, cfg.overhead, cfg.max_overhead);
+  gh::RsCodec encoder(cfg, true, shared, ctrl.get(), nullptr);
+
+  std::vector<gh::Packet> wire;
+  encoder.OnPacket(MakePacket(MakePayload(84, 1)), wire);
+  DrainRepairs(encoder, wire, 4, 3);
+  EXPECT_EQ(wire.size(), 1u); // strictly 1 copy on clean link within loss_deadband
+
+  // Once peer_loss_rate exceeds deadband (e.g. 5%), redundant small copies activate immediately
+  shared->peer_loss_rate = 0.05f;
+  shared->peer_loss_gen++;
+  wire.clear();
+  encoder.OnPacket(MakePacket(MakePayload(84, 2)), wire);
+  DrainRepairs(encoder, wire, 4, 3);
+  EXPECT_GE(wire.size(), 2u);
+}
+
 } // namespace
