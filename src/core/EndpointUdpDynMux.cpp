@@ -15,6 +15,10 @@
 #include <ranges>
 #include <utility>
 
+#include <array>
+#include <cerrno>
+#include <netinet/in.h>
+
 #include <boost/asio/buffer.hpp>
 #include <boost/lexical_cast.hpp>
 #include <boost/log/trivial.hpp>
@@ -44,18 +48,60 @@ std::string UdpDynMux::Channel::GetName() const {
 
 Omni::Fiber::Coroutine<ErrorCode> UdpDynMux::Channel::DoStart() { co_return ErrorCode{}; }
 
+void UdpDynMux::Channel::UpdateFastTxTarget() noexcept {
+  uint32_t seq = _FastTxSeq.load(std::memory_order_relaxed);
+  _FastTxSeq.store(seq + 1, std::memory_order_release);
+  if (_State == State::kRunning && _Peer.has_value() && _RemoteRxId != 0) {
+    _FastTxTarget.running = true;
+    _FastTxTarget.remote_rx_id = _RemoteRxId;
+    if (_Peer->address().is_v4()) {
+      auto v6 = boost::asio::ip::make_address_v6(boost::asio::ip::v4_mapped, _Peer->address().to_v4());
+      boost::asio::ip::udp::endpoint ep6(v6, _Peer->port());
+      std::memcpy(&_FastTxTarget.addr, ep6.data(), ep6.size());
+      _FastTxTarget.addr_len = static_cast<socklen_t>(ep6.size());
+    } else {
+      std::memcpy(&_FastTxTarget.addr, _Peer->data(), _Peer->size());
+      _FastTxTarget.addr_len = static_cast<socklen_t>(_Peer->size());
+    }
+  } else {
+    _FastTxTarget.running = false;
+    _FastTxTarget.remote_rx_id = 0;
+    _FastTxTarget.addr_len = 0;
+  }
+  _FastTxSeq.store(seq + 2, std::memory_order_release);
+}
+
+bool UdpDynMux::Channel::ReadFastTxTarget(FastTxTarget& out) const noexcept {
+  for (;;) {
+    uint32_t s1 = _FastTxSeq.load(std::memory_order_acquire);
+    if (s1 & 1u) {
+      continue;
+    }
+    out = _FastTxTarget;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    uint32_t s2 = _FastTxSeq.load(std::memory_order_relaxed);
+    if (s1 == s2) {
+      return out.running;
+    }
+  }
+}
+
 Omni::Fiber::Coroutine<void> UdpDynMux::Channel::DoWork() {
+  UpdateFastTxTarget();
   while (!_Service.value()._Stop.IsTriggered()) {
     switch (_State) {
     case State::kNegotiating: {
       _State = co_await DoWorkNegotiating();
+      UpdateFastTxTarget();
       break;
     }
     case State::kRunning: {
       _State = co_await DoWorkRunning();
+      UpdateFastTxTarget();
       break;
     }
     case State::kStopping: {
+      UpdateFastTxTarget();
       co_return;
     }
     default: {
@@ -65,15 +111,23 @@ Omni::Fiber::Coroutine<void> UdpDynMux::Channel::DoWork() {
     }
   }
   _State = State::kStopping;
+  UpdateFastTxTarget();
 }
 
 Omni::Fiber::Coroutine<UdpDynMux::Channel::State> UdpDynMux::Channel::DoWorkNegotiating() {
   auto duration = BackoffTimerDuration(50, std::chrono::milliseconds(1000), std::chrono::milliseconds(2000),
                                        std::chrono::milliseconds(30000));
+  bool skipNextSend = false;
   while (!_Service.value()._Stop.IsTriggered()) {
     if (_Peer.has_value()) {
-      BOOST_LOG_TRIVIAL(info) << GetName() << " negotiating sending initiate to " << *_Peer;
-      co_await _Parent.SendControlInitiate(_Peer.value(), _Psk, _LocalRxId, _RemoteRxId);
+      if (!skipNextSend) {
+        BOOST_LOG_TRIVIAL(info) << GetName() << " negotiating sending initiate to " << *_Peer;
+        // Announce PeerRxId=0 while still negotiating: an INITIATE carrying our cached
+        // _RemoteRxId makes a kRunning peer see both ids matched and — per the
+        // "reply only while converging" rule — stay silent, deadlocking us.
+        co_await _Parent.SendControlInitiate(_Peer.value(), _Psk, _LocalRxId, 0);
+      }
+      skipNextSend = false;
       boost::asio::steady_timer timer(_Parent._Socket.get_executor());
       timer.expires_after(duration());
       auto [stopped, state, ec] = co_await Omni::Fiber::Select(
@@ -92,6 +146,9 @@ Omni::Fiber::Coroutine<UdpDynMux::Channel::State> UdpDynMux::Channel::DoWorkNego
       if (state.has_value()) {
         if (state.value() != State::kNegotiating) {
           co_return state.value();
+        }
+        if (_Peer.has_value()) {
+          skipNextSend = true;
         }
       }
     } else if (_PeerResolver) {
@@ -119,6 +176,9 @@ Omni::Fiber::Coroutine<UdpDynMux::Channel::State> UdpDynMux::Channel::DoWorkNego
       if (state.has_value()) {
         if (state.value() != State::kNegotiating) {
           co_return state.value();
+        }
+        if (_Peer.has_value()) {
+          skipNextSend = true;
         }
       }
     }
@@ -168,6 +228,9 @@ BOOST_LOG_TRIVIAL(warning) << GetName() << " session timeout, resetting to negot
 }
 
 Omni::Fiber::Coroutine<ErrorCode> UdpDynMux::Channel::DoGracefulStop() {
+  _State = State::kStopping;
+  UpdateFastTxTarget();
+  _DirectRawRx = nullptr;
   co_await _PipielineUsageCounter.WaitAll();
   co_return ErrorCode{};
 }
@@ -194,6 +257,38 @@ Omni::Fiber::Coroutine<ErrorCode> UdpDynMux::Channel::Read(Packet& p, Cancel& c)
   }
   assert(false && "should not reach here");
   co_return ErrorCode{};
+}
+
+bool UdpDynMux::Channel::TryWriteSync(Packet& p, ErrorCode& ec) {
+  if (ServiceBase::_State != ServiceBase::State::kRunning) {
+    ec = ErrorCode{AppErrorCategory::kOperationAborted, kAppError};
+    return true;
+  }
+  if (_State != State::kRunning) {
+    ec = ErrorCode{AppErrorCategory::kInvalidPacketSession, kAppError};
+    return true;
+  }
+  if (!_Peer.has_value() || _RemoteRxId == 0) {
+    ec = ErrorCode{AppErrorCategory::kInvalidPacketSession, kAppError};
+    return true;
+  }
+  if (p._Offset < 2) {
+    ec = ErrorCode{AppErrorCategory::kInvalidPacketReserved, kAppError};
+    return true;
+  }
+  p.PushFront(_RemoteRxId);
+  boost::system::error_code raw_ec;
+  _Parent._Socket.send_to(boost::asio::const_buffer(p), _Peer.value(), 0, raw_ec);
+  if (!raw_ec) {
+    ec = ErrorCode{};
+    return true;
+  }
+  if (raw_ec == boost::asio::error::would_block || raw_ec == boost::asio::error::try_again) {
+    p.PopFront(2);
+    return false;
+  }
+  ec = raw_ec;
+  return true;
 }
 
 Omni::Fiber::Coroutine<ErrorCode> UdpDynMux::Channel::Write(Packet& p, Cancel& c) {
@@ -267,6 +362,7 @@ UdpDynMux::Channel::HandleControlPacket(boost::asio::ip::udp::endpoint peer, Pac
 BOOST_LOG_TRIVIAL(info) << GetName() << " received initiate (tx mismatch) from " << peer;
         _RemoteRxId = init->RxId;
         _Peer = peer; // peer address is strictly updated only on receiving INITIATE
+        UpdateFastTxTarget();
       } else {
         BOOST_LOG_TRIVIAL(info) << GetName() << " received initiate (tx matched) from " << peer;
       }
@@ -283,7 +379,7 @@ BOOST_LOG_TRIVIAL(info) << GetName() << " received initiate (tx mismatch) from "
       if (!myRxMatches || !peerRxMatches) {
         co_await _Parent.SendControlInitiate(peer, init->Psk, _LocalRxId, _RemoteRxId);
       }
-      co_return myRxMatches ? State::kRunning : State::kNegotiating;
+      co_return (myRxMatches || (_State == State::kRunning && peerRxMatches)) ? State::kRunning : State::kNegotiating;
     }
   } else if (msgType == static_cast<uint8_t>(UdpDynMuxProto::MsgType::kKeepalive)) {
     if (auto ping = UdpDynMuxProto::Keepalive::Deserialize(packet.Data())) {
@@ -310,6 +406,7 @@ BOOST_LOG_TRIVIAL(info) << GetName() << " received initiate (tx mismatch) from "
 BOOST_LOG_TRIVIAL(warning) << GetName() << " received INVALID_CHANNEL, resetting state to negotiating";
         _Peer = std::nullopt;
         _RemoteRxId = 0;
+        UpdateFastTxTarget();
         co_return State::kNegotiating;
       }
     }
@@ -339,6 +436,8 @@ Omni::Fiber::Coroutine<ErrorCode> UdpDynMux::DoStart() {
     _Socket.open(boost::asio::ip::udp::v6());
     _Socket.set_option(boost::asio::ip::v6_only(false));
     _Socket.bind(_Local);
+    _Socket.non_blocking(true);
+    _RawFd = _Socket.native_handle();
   _Socket.set_option(boost::asio::socket_base::send_buffer_size(4 * 1024 * 1024));
   _Socket.set_option(boost::asio::socket_base::receive_buffer_size(4 * 1024 * 1024));
     _Local = _Socket.local_endpoint();
@@ -376,6 +475,7 @@ Omni::Fiber::Coroutine<ErrorCode> UdpDynMux::DoGracefulStop() {
   }
   _RxIdToChannel.clear();
   co_await (co_await Omni::Fiber::GetCurrentFiber()).WaitAll();
+  _RawFd = -1;
   _Socket.close();
   co_return ErrorCode{};
 }
@@ -422,87 +522,215 @@ Omni::Fiber::Coroutine<void> UdpDynMux::RemoveChannel(const UdpDynMux::PskType& 
   });
 }
 
+static bool SameSockAddr(const struct sockaddr_storage& a, const struct sockaddr_storage& b) noexcept {
+  if (a.ss_family != b.ss_family) {
+    return false;
+  }
+  if (a.ss_family == AF_INET6) {
+    const auto* x = reinterpret_cast<const struct sockaddr_in6*>(&a);
+    const auto* y = reinterpret_cast<const struct sockaddr_in6*>(&b);
+    return x->sin6_port == y->sin6_port &&
+           std::memcmp(&x->sin6_addr, &y->sin6_addr, sizeof(x->sin6_addr)) == 0;
+  }
+  if (a.ss_family == AF_INET) {
+    const auto* x = reinterpret_cast<const struct sockaddr_in*>(&a);
+    const auto* y = reinterpret_cast<const struct sockaddr_in*>(&b);
+    return x->sin_port == y->sin_port && x->sin_addr.s_addr == y->sin_addr.s_addr;
+  }
+  return false;
+}
+
+static boost::asio::ip::udp::endpoint SockAddrToEndpoint(const struct sockaddr_storage& ss, socklen_t len) {
+  boost::asio::ip::udp::endpoint ep;
+  if (len <= sizeof(struct sockaddr_storage)) {
+    std::memcpy(ep.data(), &ss, len);
+    ep.resize(len);
+  }
+  return ep;
+}
+
+static void EndpointToSockAddr(const boost::asio::ip::udp::endpoint& ep, struct sockaddr_storage& ss,
+                               socklen_t& len) noexcept {
+  std::memset(&ss, 0, sizeof(ss));
+  std::memcpy(&ss, ep.data(), ep.size());
+  len = static_cast<socklen_t>(ep.size());
+}
+
 Omni::Fiber::Coroutine<void> UdpDynMux::ReadLoop() {
   auto slotTracker = _Service.value()._Stop.AsioSlot();
+  static constexpr std::size_t kRxBatch = 32;
+  struct alignas(8) RxSlot {
+    uint8_t buf[2080];
+  };
+  std::vector<RxSlot> slots(kRxBatch);
+  std::vector<struct iovec> iovs(kRxBatch);
+  std::vector<struct mmsghdr> msgs(kRxBatch);
+  std::vector<struct sockaddr_storage> peers(kRxBatch);
+
+  for (std::size_t i = 0; i < kRxBatch; ++i) {
+    iovs[i].iov_base = slots[i].buf + 2;
+    iovs[i].iov_len = 2048;
+    std::memset(&msgs[i], 0, sizeof(struct mmsghdr));
+    msgs[i].msg_hdr.msg_name = &peers[i];
+    msgs[i].msg_hdr.msg_namelen = sizeof(struct sockaddr_storage);
+    msgs[i].msg_hdr.msg_iov = &iovs[i];
+    msgs[i].msg_hdr.msg_iovlen = 1;
+  }
+
+  uint16_t cached_id = 0;
+  Channel* cached_ch = nullptr;
+  struct sockaddr_storage cached_peer {};
+  std::size_t sync_batch_streak = 0;
+
   while (!_Service.value()._Stop.IsTriggered()) {
-    Packet packet;
-    boost::asio::ip::udp::endpoint peer;
-
-    auto [err, bytes_transferred] = co_await _Socket.async_receive_from(
-        boost::asio::mutable_buffer(packet), peer,
-        boost::asio::bind_cancellation_slot(slotTracker.Slot(), Omni::Fiber::AsioUseFiber));
-    if (err) {
-      if (err == boost::asio::error::operation_aborted) {
-        BOOST_LOG_TRIVIAL(info) << GetName() << ": read loop cancelled";
-      } else {
-        BOOST_LOG_TRIVIAL(error) << GetName() << ": read error: " << err.message();
-        for (auto& [psk, channel] : _Channels) {
-          if (channel->_State == Channel::State::kRunning) {
-            // TODO: UDP read error, should we notify channels? currently just stop all channels, which will cause all
-            // pending operations to fail with operation_aborted, and upper layer can decide how to handle it (e.g. try
-            // to re-establish channel, or just give up)
-          }
+    if (sync_batch_streak >= 8) {
+      sync_batch_streak = 0;
+      cached_ch = nullptr;
+      auto [wait_ec] = co_await _Socket.async_wait(
+          boost::asio::ip::udp::socket::wait_read,
+          boost::asio::bind_cancellation_slot(slotTracker.Slot(), Omni::Fiber::AsioUseFiber));
+      if (wait_ec) {
+        if (wait_ec == boost::asio::error::operation_aborted) {
+          BOOST_LOG_TRIVIAL(info) << GetName() << ": read loop cancelled";
+        } else {
+          BOOST_LOG_TRIVIAL(error) << GetName() << ": read error: " << wait_ec.message();
         }
+        break;
       }
-      break;
-    }
-
-    packet._Length = bytes_transferred;
-
-    if (bytes_transferred < 2) {
-      BOOST_LOG_TRIVIAL(info) << GetName() << ": ignored empty/short packet";
       continue;
     }
 
-    uint16_t channelId = UdpDynMuxProto::ReadUint16Be(packet._Data.data() + packet._Offset);
-    if (channelId == 0) {
-      // Control packet
-      if (bytes_transferred >= 3) {
-        UdpDynMuxProto::MsgType msgType(UdpDynMuxProto::MsgType(packet._Data[packet._Offset + 2]));
-        switch (msgType) {
-        case UdpDynMuxProto::MsgType::kInitiate:
-        case UdpDynMuxProto::MsgType::kKeepalive:
-        case UdpDynMuxProto::MsgType::kKeepaliveAck:
-        case UdpDynMuxProto::MsgType::kInvalidPsk: {
-          if (bytes_transferred < 19) {
-            break;
+    for (std::size_t i = 0; i < kRxBatch; ++i) {
+      msgs[i].msg_hdr.msg_namelen = sizeof(struct sockaddr_storage);
+      msgs[i].msg_hdr.msg_flags = 0;
+      msgs[i].msg_len = 0;
+    }
+
+    int n = ::recvmmsg(_RawFd, msgs.data(), kRxBatch, MSG_DONTWAIT, nullptr);
+    if (n < 0) {
+      int e = errno;
+      if (e == EINTR) {
+        continue;
+      }
+      if (e == EAGAIN || e == EWOULDBLOCK) {
+        sync_batch_streak = 0;
+        cached_ch = nullptr;
+        auto [wait_ec] = co_await _Socket.async_wait(
+            boost::asio::ip::udp::socket::wait_read,
+            boost::asio::bind_cancellation_slot(slotTracker.Slot(), Omni::Fiber::AsioUseFiber));
+        if (wait_ec) {
+          if (wait_ec == boost::asio::error::operation_aborted) {
+            BOOST_LOG_TRIVIAL(info) << GetName() << ": read loop cancelled";
+          } else {
+            BOOST_LOG_TRIVIAL(error) << GetName() << ": read error: " << wait_ec.message();
           }
-          auto psk = UdpDynMuxProto::ReadPsk(packet._Data.data() + packet._Offset + 3);
-          auto it = _Channels.find(psk);
-          if (it == _Channels.end()) {
-            break;
-          }
-          auto channel = it->second;
-          co_await channel->_ControlPacket.GetProducer().Put(std::make_tuple(peer, std::move(packet)));
           break;
         }
-        case UdpDynMuxProto::MsgType::kInvalidChannel: {
-          if (auto err = UdpDynMuxProto::InvalidChannel::Deserialize(packet.Data())) {
-            // TODO: find a way to look by id or peer, currently just broadcast to all channels, and let channel decide
-            // whether it's for them or not, which is not efficient but should be fine since this should be a rare event
-            for (auto& [psk, channel] : _Channels) {
-              if (channel->_RemoteRxId == err->ChannelId && channel->_Peer == peer) {
-                co_await channel->_ControlPacket.GetProducer().Put(std::make_tuple(peer, std::move(packet)));
+        continue;
+      }
+      BOOST_LOG_TRIVIAL(error) << GetName() << ": recvmmsg error: " << std::strerror(e);
+      break;
+    }
+
+    if (n == 0) {
+      sync_batch_streak = 0;
+      continue;
+    }
+    ++sync_batch_streak;
+
+    bool cached_touched = false;
+    for (int i = 0; i < n; ++i) {
+      std::size_t bytes_transferred = msgs[i].msg_len;
+      if (bytes_transferred < 2) {
+        BOOST_LOG_TRIVIAL(info) << GetName() << ": ignored empty/short packet";
+        continue;
+      }
+
+      uint16_t channelId = UdpDynMuxProto::ReadUint16Be(slots[i].buf + 2);
+      if (channelId != 0 && channelId == cached_id && cached_ch != nullptr &&
+          cached_ch->_State == Channel::State::kRunning && cached_ch->_DirectRawRx &&
+          SameSockAddr(peers[i], cached_peer)) {
+        if (cached_ch->_DirectRawRx(slots[i].buf + 4, bytes_transferred - 2)) {
+          cached_touched = true;
+          continue;
+        }
+      }
+
+      auto peer = SockAddrToEndpoint(peers[i], msgs[i].msg_hdr.msg_namelen);
+      if (channelId == 0) {
+        if (bytes_transferred >= 3) {
+          Packet packet(bytes_transferred);
+          std::memcpy(packet._Data.data() + packet._Offset, slots[i].buf + 2, bytes_transferred);
+          UdpDynMuxProto::MsgType msgType(UdpDynMuxProto::MsgType(packet._Data[packet._Offset + 2]));
+          switch (msgType) {
+          case UdpDynMuxProto::MsgType::kInitiate:
+          case UdpDynMuxProto::MsgType::kKeepalive:
+          case UdpDynMuxProto::MsgType::kKeepaliveAck:
+          case UdpDynMuxProto::MsgType::kInvalidPsk: {
+            if (bytes_transferred < 19) {
+              break;
+            }
+            auto psk = UdpDynMuxProto::ReadPsk(packet._Data.data() + packet._Offset + 3);
+            auto it = _Channels.find(psk);
+            if (it == _Channels.end()) {
+              break;
+            }
+            auto channel = it->second;
+            cached_ch = nullptr;
+            cached_touched = false;
+            co_await channel->_ControlPacket.GetProducer().Put(std::make_tuple(peer, std::move(packet)));
+            break;
+          }
+          case UdpDynMuxProto::MsgType::kInvalidChannel: {
+            if (auto err = UdpDynMuxProto::InvalidChannel::Deserialize(packet.Data())) {
+              for (auto& [psk, channel] : _Channels) {
+                if (channel->_RemoteRxId == err->ChannelId && channel->_Peer == peer) {
+                  cached_ch = nullptr;
+                  cached_touched = false;
+                  co_await channel->_ControlPacket.GetProducer().Put(std::make_tuple(peer, std::move(packet)));
+                }
               }
             }
+            break;
           }
-          break;
-        }
-        default:
-          assert(false);
-        }
-      }
-    } else {
-      if (auto it = _RxIdToChannel.find(channelId); it != _RxIdToChannel.end()) {
-        auto channel = it->second;
-        if (channel->_State == Channel::State::kRunning && channel->_Peer == peer) {
-          co_await channel->_DataPacket.GetProducer().Put(std::move(packet));
-        } else {
-          co_await SendControlInvalidChannel(peer, channelId);
+          default:
+            assert(false);
+          }
         }
       } else {
-        co_await SendControlInvalidChannel(peer, channelId);
+        if (auto it = _RxIdToChannel.find(channelId); it != _RxIdToChannel.end()) {
+          auto channel = it->second;
+          if (channel->_State == Channel::State::kRunning && channel->_Peer == peer) {
+            if (channel->_DirectRawRx) {
+              cached_id = channelId;
+              cached_ch = channel.get();
+              socklen_t tmp_len = 0;
+              EndpointToSockAddr(peer, cached_peer, tmp_len);
+              if (channel->_DirectRawRx(slots[i].buf + 4, bytes_transferred - 2)) {
+                cached_touched = true;
+                continue;
+              }
+            }
+            Packet packet(bytes_transferred);
+            std::memcpy(packet._Data.data() + packet._Offset, slots[i].buf + 2, bytes_transferred);
+            cached_ch = nullptr;
+            cached_touched = false;
+            co_await channel->_DataPacket.GetProducer().Put(std::move(packet));
+          } else {
+            cached_ch = nullptr;
+            cached_touched = false;
+            co_await SendControlInvalidChannel(peer, channelId);
+          }
+        } else {
+          cached_ch = nullptr;
+          cached_touched = false;
+          co_await SendControlInvalidChannel(peer, channelId);
+        }
       }
+    }
+
+    if (cached_touched && cached_ch != nullptr) {
+      cached_ch->_LastSeen = std::chrono::steady_clock::now();
     }
   }
 }

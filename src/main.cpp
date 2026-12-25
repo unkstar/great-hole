@@ -9,6 +9,7 @@
 #include "Asio.hpp"
 #include "Cancel.hpp"
 #include "Coroutine.hpp"
+#include "FecConfig.hpp"
 #include "GetCurrentFiber.hpp"
 #include "LuaEngine.hpp"
 #include "StackTrace.hpp"
@@ -23,7 +24,10 @@ using namespace gh;
 
 int main(int ac, char** av) {
   po::options_description desc("Options");
-  desc.add_options()("help", "print this message")("startlua", po::value<std::string>(), "the lua script run at start");
+  desc.add_options()
+      ("help", "print this message")
+      ("startlua", po::value<std::string>(), "the lua script run at start")
+      ("threads", po::value<int>()->default_value(0), "worker thread mode (0=auto, 1=single, 2=duplex, 3=split-fec)");
 
   po::positional_options_description pd;
   pd.add("startlua", 1);
@@ -43,6 +47,8 @@ int main(int ac, char** av) {
     std::cout << desc << std::endl;
     return 1;
   }
+
+  gh::SetDefaultThreadMode(vm["threads"].as<int>());
 
   auto start = vm["startlua"].as<std::string>();
   try {

@@ -95,7 +95,7 @@ void LcrqCodec::SendBatch(std::vector<Packet>& out) {
             iv.resize(_Cfg.iv_len);
             for (auto& b : iv) b = static_cast<uint8_t>(std::rand() & 0xFF);
         }
-        float fb_loss = _Shared ? _Shared->latest_loss_rate : 0.0f;
+        float fb_loss = _Shared ? _Shared->latest_loss_rate.load() : 0.0f;
         uint8_t fb = static_cast<uint8_t>(std::min(fb_loss * 250.0f, 250.0f));
         uint32_t repeat_dw = (group_seq & 0xFFFFFF) | static_cast<uint32_t>(flags | kRepeat) << 24;
         for (uint32_t i = 0; i < copies; i++) {
@@ -163,7 +163,7 @@ void LcrqCodec::SendBatch(std::vector<Packet>& out) {
                 op.PushFrontLE(static_cast<uint8_t>(K));
                 op.PushFrontLE(static_cast<uint8_t>(esi));
             }
-            float fb_loss2 = _Shared ? _Shared->latest_loss_rate : 0.0f;
+            float fb_loss2 = _Shared ? _Shared->latest_loss_rate.load() : 0.0f;
             uint8_t fb2 = static_cast<uint8_t>(std::min(fb_loss2 * 250.0f, 250.0f));
             op.PushFrontLE(fb2);
             op.PushFrontLE(final_dw);

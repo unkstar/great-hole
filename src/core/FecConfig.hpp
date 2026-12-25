@@ -1,8 +1,10 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 
 namespace gh {
 
@@ -30,6 +32,9 @@ struct FecConfig {
     uint32_t ping_loss_threshold = 5;     // consecutive PING loss threshold
     uint32_t decode_timeout_ms = 200;     // initial decode timeout (RTT-calibrated override)
 
+    // Worker thread mode: 0 = auto (by hardware_concurrency), 1 = single, 2 = duplex, 3 = split-fec
+    int threads = 0;
+
     // Adaptive overhead algorithm selection
     uint8_t algo = 1;                  // algorithm 0~7 (see fec-spec.md)
     uint32_t loss_window_groups = 50;  // groups per loss-rate update (~500ms-1s)
@@ -43,9 +48,34 @@ struct FecConfig {
     float test_drop_rate2 = 0.0f;      // secondary parameter (model-dependent)
     uint32_t test_drop_burst = 1;      // burst length / period (model-dependent)
 
-    // 统计系统 (LLM-CSV 模式, 2026-08-28). 可空: 默认 nullptr = 统计关闭,
-    // 不影响现有数据面。由 lua `stats` 配置创建并注入。
     std::shared_ptr<FecStats> stats;
 };
+
+inline std::atomic<int>& DefaultThreadModeStorage() noexcept {
+    static std::atomic<int> mode{0};
+    return mode;
+}
+
+inline void SetDefaultThreadMode(int m) noexcept {
+    DefaultThreadModeStorage().store(m, std::memory_order_relaxed);
+}
+
+inline int GetDefaultThreadMode() noexcept {
+    return DefaultThreadModeStorage().load(std::memory_order_relaxed);
+}
+
+inline int ResolveThreadMode(int requested, bool is_fec) noexcept {
+    int m = (requested > 0) ? requested : GetDefaultThreadMode();
+    if (m <= 0) {
+        const unsigned hc = std::thread::hardware_concurrency();
+        if (hc <= 1) m = 1;
+        else if (hc <= 3) m = 2;
+        else m = 3;
+    }
+    if (m < 1) m = 1;
+    const int cap = is_fec ? 3 : 2;
+    if (m > cap) m = cap;
+    return m;
+}
 
 } // namespace gh

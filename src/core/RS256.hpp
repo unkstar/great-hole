@@ -42,8 +42,9 @@ public:
                        const std::vector<std::vector<uint8_t>>& known_rows,
                        std::vector<std::vector<uint8_t>>& out_src);
 
-private:
+public:
     static void InitTables();
+private:
     static inline uint8_t Mul(uint8_t a, uint8_t b);
 };
 

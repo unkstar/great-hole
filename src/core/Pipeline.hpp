@@ -25,6 +25,7 @@ public:
   Omni::Fiber::Coroutine<ErrorCode> Stop() override;
 
 protected:
+  virtual bool AllowRawFastPath() const { return true; }
   bool IsCritical(const ErrorCode& ec);
 
   virtual Omni::Fiber::Coroutine<void> Process();

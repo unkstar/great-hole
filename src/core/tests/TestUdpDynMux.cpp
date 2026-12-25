@@ -10,6 +10,7 @@
 #include "Cancel.hpp"
 #include "Coroutine.hpp"
 #include "EndpointUdpDynMux.hpp"
+#include "EndpointUdpDynMuxProtocol.hpp"
 #include "Fiber.hpp"
 #include "GetCurrentFiber.hpp"
 #include "Manager.hpp"
@@ -518,6 +519,159 @@ TEST(UdpDynMuxTest, InvalidChannelAndRenegotiation) {
     co_await dev1New->Stop();
     co_await dev2->Stop();
 
+    co_await current.WaitAll();
+    testPassed = true;
+    co_return;
+  });
+
+  RunEventLoop(io);
+  EXPECT_TRUE(testPassed);
+}
+
+TEST(UdpDynMuxTest, NegotiatingDoesNotPrematurelyRunOnRepeatedZeroInitiate) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io);
+  Omni::Fiber::Manager manager(executor);
+
+  auto dev1 = std::make_shared<UdpDynMux>(io, udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+  bool testPassed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    Omni::Fiber::Fiber& current = co_await Omni::Fiber::GetCurrentFiber();
+    auto err1 = co_await dev1->Start();
+    EXPECT_FALSE(err1);
+
+    UdpDynMux::PskType psk = {9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2, 3, 4, 5, 6};
+    auto ch1 = co_await dev1->CreateChannel(psk);
+    EXPECT_NE(ch1, nullptr);
+
+    udp::socket peerSock(io, udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    constexpr uint16_t kPeerRx = 12345;
+    std::array<uint8_t, UdpDynMuxProto::Initiate::kSize> txBuf{};
+    UdpDynMuxProto::Initiate{psk, kPeerRx, 0}.Serialize(txBuf);
+
+    // 1st zero-PeerRxId initiate
+    co_await peerSock.async_send_to(boost::asio::buffer(txBuf), dev1->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+    std::array<uint8_t, 256> rxBuf{};
+    udp::endpoint sender;
+    auto [rxEc1, n1] = co_await peerSock.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    auto reply1 = UdpDynMuxProto::Initiate::Deserialize(std::span<const uint8_t>(rxBuf.data(), n1));
+    EXPECT_TRUE(reply1.has_value());
+    EXPECT_EQ(reply1->PeerRxId, kPeerRx);
+    uint16_t dev1Rx = reply1->RxId;
+    EXPECT_NE(dev1Rx, 0);
+
+    // 2nd zero-PeerRxId initiate (simulating lost reply1 + retransmit): dev1 must NOT enter kRunning yet
+    co_await peerSock.async_send_to(boost::asio::buffer(txBuf), dev1->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+    auto [rxEc2, n2] = co_await peerSock.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    auto reply2 = UdpDynMuxProto::Initiate::Deserialize(std::span<const uint8_t>(rxBuf.data(), n2));
+    EXPECT_TRUE(reply2.has_value());
+    EXPECT_EQ(reply2->PeerRxId, kPeerRx);
+
+    Cancel cancelObj;
+    Packet blockedPkt;
+    std::string msg = "Hello!";
+    blockedPkt._Offset = 2;
+    std::copy(msg.begin(), msg.end(), blockedPkt._Data.begin() + blockedPkt._Offset);
+    blockedPkt._Length = msg.size();
+    auto preWriteErr = co_await ch1->Write(blockedPkt, cancelObj);
+    EXPECT_TRUE(static_cast<bool>(preWriteErr));
+
+    // Complete handshake by echoing dev1Rx
+    UdpDynMuxProto::Initiate{psk, kPeerRx, dev1Rx}.Serialize(txBuf);
+    co_await peerSock.async_send_to(boost::asio::buffer(txBuf), dev1->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+    co_await Omni::Fiber::Yield();
+    boost::asio::steady_timer t(io);
+    t.expires_after(std::chrono::milliseconds(15));
+    co_await t.async_wait(Omni::Fiber::AsioUseFiber);
+
+    Packet okPkt;
+    okPkt._Offset = 2;
+    std::copy(msg.begin(), msg.end(), okPkt._Data.begin() + okPkt._Offset);
+    okPkt._Length = msg.size();
+    auto okWriteErr = co_await ch1->Write(okPkt, cancelObj);
+    EXPECT_FALSE(okWriteErr);
+
+    auto [rxEcd, dn] = co_await peerSock.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    EXPECT_EQ(dn, 2 + msg.size());
+    EXPECT_EQ(UdpDynMuxProto::ReadUint16Be(rxBuf.data()), kPeerRx);
+
+    peerSock.close();
+    co_await dev1->Stop();
+    co_await current.WaitAll();
+    testPassed = true;
+    co_return;
+  });
+
+  RunEventLoop(io);
+  EXPECT_TRUE(testPassed);
+}
+
+TEST(UdpDynMuxTest, LateZeroPeerRxInitiateDoesNotDeadlock) {
+  boost::asio::io_context io;
+  Omni::Fiber::AsioExecutor executor(io);
+  Omni::Fiber::Manager manager(executor);
+
+  bool testPassed = false;
+
+  manager.SpawnRoot("root", [&]() -> Omni::Fiber::Coroutine<void> {
+    Omni::Fiber::Fiber& current = co_await Omni::Fiber::GetCurrentFiber();
+    udp::socket rawPeer(io, udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    auto resolver = std::make_shared<ResolverStaticEndpoint>(rawPeer.local_endpoint());
+
+    auto dev2 = std::make_shared<UdpDynMux>(io, udp::endpoint(boost::asio::ip::address_v6::loopback(), 0));
+    auto err2 = co_await dev2->Start();
+    EXPECT_FALSE(err2);
+
+    UdpDynMux::PskType psk = {7, 7, 7, 7, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    auto ch2 = co_await dev2->CreateChannel(psk, resolver);
+    EXPECT_NE(ch2, nullptr);
+
+    std::array<uint8_t, 256> rxBuf{};
+    udp::endpoint sender;
+    auto [rawEc1, n1] = co_await rawPeer.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    auto init1 = UdpDynMuxProto::Initiate::Deserialize(std::span<const uint8_t>(rxBuf.data(), n1));
+    EXPECT_TRUE(init1.has_value());
+    EXPECT_EQ(init1->PeerRxId, 0);
+    uint16_t dev2Rx = init1->RxId;
+
+    // Peer replies with matched dev2Rx -> dev2 transitions to kRunning and replies INITIATE(dev2Rx, kRawPeerRx)
+    constexpr uint16_t kRawPeerRx = 0x4321;
+    std::array<uint8_t, UdpDynMuxProto::Initiate::kSize> txBuf{};
+    UdpDynMuxProto::Initiate{psk, kRawPeerRx, dev2Rx}.Serialize(txBuf);
+    co_await rawPeer.async_send_to(boost::asio::buffer(txBuf), dev2->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+    auto [ackEc, nAck] = co_await rawPeer.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    auto ack = UdpDynMuxProto::Initiate::Deserialize(std::span<const uint8_t>(rxBuf.data(), nAck));
+    EXPECT_TRUE(ack.has_value());
+    EXPECT_EQ(ack->RxId, dev2Rx);
+    EXPECT_EQ(ack->PeerRxId, kRawPeerRx);
+
+    // Delayed stale PeerRxId=0 INITIATE arrives while dev2 is kRunning
+    UdpDynMuxProto::Initiate{psk, kRawPeerRx, 0}.Serialize(txBuf);
+    co_await rawPeer.async_send_to(boost::asio::buffer(txBuf), dev2->LocalEndpoint(), Omni::Fiber::AsioUseFiber);
+
+    // dev2 MUST reply with dev2's view of PeerRxId AND remain kRunning
+    auto [rawEc2, n2] = co_await rawPeer.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    auto reply = UdpDynMuxProto::Initiate::Deserialize(std::span<const uint8_t>(rxBuf.data(), n2));
+    EXPECT_TRUE(reply.has_value());
+    EXPECT_EQ(reply->RxId, dev2Rx);
+    EXPECT_EQ(reply->PeerRxId, kRawPeerRx);
+
+    Cancel cancelObj;
+    Packet p;
+    std::string payload = "StillRunning!";
+    p._Offset = 2;
+    std::copy(payload.begin(), payload.end(), p._Data.begin() + p._Offset);
+    p._Length = payload.size();
+    auto writeErr = co_await ch2->Write(p, cancelObj);
+    EXPECT_FALSE(writeErr);
+
+    auto [rawEcd, dn] = co_await rawPeer.async_receive_from(boost::asio::buffer(rxBuf), sender, Omni::Fiber::AsioUseFiber);
+    EXPECT_EQ(dn, 2 + payload.size());
+    EXPECT_EQ(UdpDynMuxProto::ReadUint16Be(rxBuf.data()), kRawPeerRx);
+
+    rawPeer.close();
+    co_await dev2->Stop();
     co_await current.WaitAll();
     testPassed = true;
     co_return;

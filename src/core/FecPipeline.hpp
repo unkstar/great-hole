@@ -28,6 +28,7 @@ public:
     ~FecPipeline() override;
 
 protected:
+    bool AllowRawFastPath() const override { return false; }
     Omni::Fiber::Coroutine<void> Process() override;
 
 private:

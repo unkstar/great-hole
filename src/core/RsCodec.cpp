@@ -141,9 +141,10 @@ void RsCodec::MaybeUpdateOverheadCtrl(const std::chrono::steady_clock::time_poin
     float sample = _Shared->peer_loss_rate;
     // If feedback has gone stale (> feedback_stale_ms), don't let an old 0% sample
     // strip protection or an old 50% sample pin overhead forever; use configured floor.
+    const auto fb_tp = _Shared->last_peer_fb_time.load();
     if (_Cfg.feedback_stale_ms > 0 &&
-        _Shared->last_peer_fb_time.time_since_epoch().count() != 0 &&
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - _Shared->last_peer_fb_time).count() >=
+        fb_tp.time_since_epoch().count() != 0 &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(now - fb_tp).count() >=
             static_cast<int64_t>(_Cfg.feedback_stale_ms)) {
         return;
     }
@@ -383,7 +384,7 @@ void RsCodec::EncodePacket(Packet&& p, std::vector<Packet>& out) {
     const size_t dlen = p.DataSize();
     if (dlen == 0) return;
     const auto now = std::chrono::steady_clock::now();
-    const float fb_loss = _Shared ? _Shared->latest_loss_rate : 0.0f;
+    const float fb_loss = _Shared ? _Shared->latest_loss_rate.load() : 0.0f;
     const uint8_t fb = static_cast<uint8_t>(std::min(fb_loss * 250.0f, 250.0f));
 
     // Small packets (<256B payload) or oversized: direct send with paced redundancy
@@ -396,7 +397,7 @@ void RsCodec::EncodePacket(Packet&& p, std::vector<Packet>& out) {
             float oh = std::clamp(_OverheadCtrl->GetOverhead(), _Cfg.overhead, _Cfg.max_overhead);
             const float p_eff = _OverheadCtrl->GetEffectiveLoss();
             if (p_eff > 0.001f) {
-                const float peer_burst = _Shared ? _Shared->peer_burst_len : 1.0f;
+                const float peer_burst = _Shared ? _Shared->peer_burst_len.load() : 1.0f;
                 const uint32_t ref_m = AdaptiveOverhead::ComputeFiniteBlockRepairs(
                     10u, p_eff, peer_burst, _Cfg.overhead, _Cfg.max_overhead);
                 oh = std::max(oh, static_cast<float>(ref_m) / 10.0f);
@@ -509,7 +510,7 @@ void RsCodec::SendRsRepair(const std::vector<Packet>& batch, uint32_t batch_star
     if (_OverheadCtrl) {
         const float p_eff = _OverheadCtrl->GetEffectiveLoss();
         if (p_eff > 0.001f) {
-            const float peer_burst = _Shared ? _Shared->peer_burst_len : 1.0f;
+            const float peer_burst = _Shared ? _Shared->peer_burst_len.load() : 1.0f;
             // Interleaving splits physical bursts across `stride` lanes, reducing intra-batch correlation
             const float eff_burst = 1.0f + (peer_burst - 1.0f) / static_cast<float>(stride);
             const uint32_t m_fb = AdaptiveOverhead::ComputeFiniteBlockRepairs(
@@ -550,7 +551,7 @@ void RsCodec::SendRsRepair(const std::vector<Packet>& batch, uint32_t batch_star
     RS256::EncodeRepair(_EncSrcBuf, T, RS256::BuildCoeffs(k, m), _EncRepBuf);
 
     const uint32_t bid = batch_start_seq & kSeqMask;
-    const float fb_loss = _Shared ? _Shared->latest_loss_rate : 0.0f;
+    const float fb_loss = _Shared ? _Shared->latest_loss_rate.load() : 0.0f;
     const uint8_t fb = static_cast<uint8_t>(std::min(fb_loss * 250.0f, 250.0f));
     // Encode interleave stride-1 in unused flags[0..2] (stride=1 -> 0, backward compatible!)
     const uint8_t repair_flags = static_cast<uint8_t>(kRsRepair | ((stride - 1u) & 0x07u));

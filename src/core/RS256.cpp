@@ -1,6 +1,7 @@
 #include "RS256.hpp"
 
 #include <cstring>
+#include <mutex>
 
 namespace gh {
 
@@ -10,26 +11,26 @@ uint8_t g_exp[512];
 uint8_t g_log[256];
 uint8_t g_inv[256];
 uint8_t g_mul[256][256];
-bool g_tables_ready = false;
+std::once_flag g_tables_once;
 
 void ensure_tables() {
-    if (g_tables_ready) return;
-    uint16_t x = 1;
-    for (int i = 0; i < 255; i++) {
-        g_exp[i] = static_cast<uint8_t>(x);
-        g_log[x] = static_cast<uint8_t>(i);
-        x <<= 1;
-        if (x & 0x100) x ^= 0x11D;
-    }
-    for (int i = 255; i < 512; i++) g_exp[i] = g_exp[i - 255];
-    g_inv[0] = 0;
-    for (int i = 1; i < 256; i++) g_inv[i] = g_exp[255 - g_log[i]];
-    for (int a = 0; a < 256; a++) {
-        for (int b = 0; b < 256; b++) {
-            g_mul[a][b] = (a == 0 || b == 0) ? 0 : g_exp[static_cast<int>(g_log[a]) + g_log[b]];
+    std::call_once(g_tables_once, []() {
+        uint16_t x = 1;
+        for (int i = 0; i < 255; i++) {
+            g_exp[i] = static_cast<uint8_t>(x);
+            g_log[x] = static_cast<uint8_t>(i);
+            x <<= 1;
+            if (x & 0x100) x ^= 0x11D;
         }
-    }
-    g_tables_ready = true;
+        for (int i = 255; i < 512; i++) g_exp[i] = g_exp[i - 255];
+        g_inv[0] = 0;
+        for (int i = 1; i < 256; i++) g_inv[i] = g_exp[255 - g_log[i]];
+        for (int a = 0; a < 256; a++) {
+            for (int b = 0; b < 256; b++) {
+                g_mul[a][b] = (a == 0 || b == 0) ? 0 : g_exp[static_cast<int>(g_log[a]) + g_log[b]];
+            }
+        }
+    });
 }
 
 inline uint8_t gf_mul(uint8_t a, uint8_t b) {
@@ -121,21 +122,45 @@ void RS256::EncodeRepair(const std::vector<std::vector<uint8_t>>& src, uint32_t 
         if (first < 0) continue;
         const uint8_t c0 = c[first];
         const uint8_t* s0 = src[first].data();
+        uint8_t* __restrict out_p = out.data();
         if (c0 == 1) {
-            std::memcpy(out.data(), s0, T);
+            std::memcpy(out_p, s0, T);
         } else {
-            const uint8_t* mul0 = g_mul[c0];
-            for (uint32_t b = 0; b < T; b++) {
-                out[b] = mul0[s0[b]];
+            const uint8_t* __restrict mul0 = g_mul[c0];
+            const uint8_t* __restrict s0_p = s0;
+            uint32_t b = 0;
+            for (; b + 4 <= T; b += 4) {
+                uint8_t v0 = mul0[s0_p[b]];
+                uint8_t v1 = mul0[s0_p[b + 1]];
+                uint8_t v2 = mul0[s0_p[b + 2]];
+                uint8_t v3 = mul0[s0_p[b + 3]];
+                out_p[b] = v0;
+                out_p[b + 1] = v1;
+                out_p[b + 2] = v2;
+                out_p[b + 3] = v3;
+            }
+            for (; b < T; b++) {
+                out_p[b] = mul0[s0_p[b]];
             }
         }
         for (uint32_t i = static_cast<uint32_t>(first) + 1; i < k; i++) {
             const uint8_t y = c[i];
             if (y == 0) continue;
-            const uint8_t* s = src[i].data();
-            const uint8_t* mul_y = g_mul[y];
-            for (uint32_t b = 0; b < T; b++) {
-                out[b] ^= mul_y[s[b]];
+            const uint8_t* __restrict s = src[i].data();
+            const uint8_t* __restrict mul_y = g_mul[y];
+            uint32_t b = 0;
+            for (; b + 4 <= T; b += 4) {
+                uint8_t v0 = out_p[b] ^ mul_y[s[b]];
+                uint8_t v1 = out_p[b + 1] ^ mul_y[s[b + 1]];
+                uint8_t v2 = out_p[b + 2] ^ mul_y[s[b + 2]];
+                uint8_t v3 = out_p[b + 3] ^ mul_y[s[b + 3]];
+                out_p[b] = v0;
+                out_p[b + 1] = v1;
+                out_p[b + 2] = v2;
+                out_p[b + 3] = v3;
+            }
+            for (; b < T; b++) {
+                out_p[b] ^= mul_y[s[b]];
             }
         }
     }
@@ -167,21 +192,45 @@ bool RS256::Decode(const std::vector<std::vector<uint8_t>>& known, uint32_t T,
         if (first < 0) continue;
         const uint8_t firstCoefficient = inv[i][first];
         const uint8_t* s0 = known[first].data();
+        uint8_t* __restrict out_p = out;
         if (firstCoefficient == 1) {
-            std::memcpy(out, s0, T);
+            std::memcpy(out_p, s0, T);
         } else {
-            const uint8_t* mul0 = g_mul[firstCoefficient];
-            for (uint32_t b = 0; b < T; b++) {
-                out[b] = mul0[s0[b]];
+            const uint8_t* __restrict mul0 = g_mul[firstCoefficient];
+            const uint8_t* __restrict s0_p = s0;
+            uint32_t b = 0;
+            for (; b + 4 <= T; b += 4) {
+                uint8_t v0 = mul0[s0_p[b]];
+                uint8_t v1 = mul0[s0_p[b + 1]];
+                uint8_t v2 = mul0[s0_p[b + 2]];
+                uint8_t v3 = mul0[s0_p[b + 3]];
+                out_p[b] = v0;
+                out_p[b + 1] = v1;
+                out_p[b + 2] = v2;
+                out_p[b + 3] = v3;
+            }
+            for (; b < T; b++) {
+                out_p[b] = mul0[s0_p[b]];
             }
         }
         for (size_t r = static_cast<size_t>(first) + 1; r < k; r++) {
             const uint8_t y = inv[i][r];
             if (y == 0) continue;
-            const uint8_t* s = known[r].data();
-            const uint8_t* mul_y = g_mul[y];
-            for (uint32_t b = 0; b < T; b++) {
-                out[b] ^= mul_y[s[b]];
+            const uint8_t* __restrict s = known[r].data();
+            const uint8_t* __restrict mul_y = g_mul[y];
+            uint32_t b = 0;
+            for (; b + 4 <= T; b += 4) {
+                uint8_t v0 = out_p[b] ^ mul_y[s[b]];
+                uint8_t v1 = out_p[b + 1] ^ mul_y[s[b + 1]];
+                uint8_t v2 = out_p[b + 2] ^ mul_y[s[b + 2]];
+                uint8_t v3 = out_p[b + 3] ^ mul_y[s[b + 3]];
+                out_p[b] = v0;
+                out_p[b + 1] = v1;
+                out_p[b + 2] = v2;
+                out_p[b + 3] = v3;
+            }
+            for (; b < T; b++) {
+                out_p[b] ^= mul_y[s[b]];
             }
         }
     }

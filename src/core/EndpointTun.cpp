@@ -31,11 +31,13 @@ Omni::Fiber::Coroutine<ErrorCode> Tun::DoStart() {
 
   _TunFileDescriptor.assign(fd);
   _TunFileDescriptor.non_blocking(true);
+  _RawFd = fd;
   co_return ErrorCode{};
 }
 
 Omni::Fiber::Coroutine<ErrorCode> Tun::DoGracefulStop() {
   co_await _PipielineUsageCounter.WaitAll();
+  _RawFd = -1;
   _TunFileDescriptor.close();
   co_return ErrorCode{};
 }
@@ -85,6 +87,29 @@ Omni::Fiber::Coroutine<ErrorCode> Tun::Write(Packet& p, Cancel& c) {
   co_return ErrorCode{};
 }
 
+
+bool Tun::TryWriteSync(Packet& p, ErrorCode& ec) {
+  if (p._Length == 0) {
+    ec = ErrorCode{};
+    return true;
+  }
+  boost::system::error_code raw_ec;
+  std::size_t n = _TunFileDescriptor.write_some(boost::asio::const_buffer(p), raw_ec);
+  if (!raw_ec && n == p._Length) {
+    ec = ErrorCode{};
+    return true;
+  }
+  if (raw_ec == boost::asio::error::would_block || raw_ec == boost::asio::error::try_again) {
+    return false;
+  }
+  if (!raw_ec && n > 0 && n < p._Length) {
+    p.PopFront(n);
+    return false;
+  }
+  ec = raw_ec ? ErrorCode(raw_ec.value(), system_category()) : ErrorCode{boost::asio::error::eof};
+  if (_Stats) _Stats->WriteFail(ec.value(), p._Length);
+  return true;
+}
 
 ErrorCode Tun::TryRead(Packet& p) {
   boost::system::error_code ec;

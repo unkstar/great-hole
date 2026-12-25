@@ -398,9 +398,9 @@ TEST(RsCodecTest, AdaptiveRecoveryUnder8PercentBurstLoss) {
   uint32_t eval_sent = 0, eval_delivered = 0, eval_wire_lost = 0;
   for (uint32_t batch = 0; batch < 100; ++batch) {
     // Propagate decoder feedback back to encoder (simulating reverse fb + FEEDBACK)
-    shared_enc->peer_loss_rate = shared_dec->latest_loss_rate;
-    shared_enc->peer_burst_len = shared_dec->latest_burst_len;
-    shared_enc->peer_loss_gen = shared_dec->latest_loss_gen;
+    shared_enc->peer_loss_rate = shared_dec->latest_loss_rate.load();
+    shared_enc->peer_burst_len = shared_dec->latest_burst_len.load();
+    shared_enc->peer_loss_gen = shared_dec->latest_loss_gen.load();
     shared_enc->last_peer_fb_time = std::chrono::steady_clock::now();
 
     std::vector<gh::Packet> wire, decoded;

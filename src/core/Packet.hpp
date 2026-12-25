@@ -17,13 +17,21 @@ public:
   static constexpr const std::size_t kReservedFront = 32;
 
   explicit Packet(const std::size_t length = kCapacity, const std::size_t offset = kReservedFront)
-      : _Data(length + offset), _Offset(offset), _Length(length) {}
-  ~Packet() {}
+      : _Data(AcquireBuffer(length + offset)), _Offset(offset), _Length(length) {}
+  ~Packet() { ReleaseBuffer(std::move(_Data)); }
 
   Packet(const Packet&) = delete;
   Packet& operator=(const Packet&) = delete;
-  Packet(Packet&&) = default;
-  Packet& operator=(Packet&&) = default;
+  Packet(Packet&&) noexcept = default;
+  Packet& operator=(Packet&& other) noexcept {
+    if (this != &other) {
+      ReleaseBuffer(std::move(_Data));
+      _Data = std::move(other._Data);
+      _Offset = other._Offset;
+      _Length = other._Length;
+    }
+    return *this;
+  }
 
   operator boost::asio::const_buffer() const { return {_Data.data() + _Offset, _Length}; }
   operator boost::asio::mutable_buffer() { return {_Data.data() + _Offset, _Length}; }
@@ -86,6 +94,44 @@ public:
   std::vector<uint8_t> _Data;
   std::size_t _Offset;
   std::size_t _Length;
+
+private:
+  struct BufferPool {
+    std::vector<std::vector<uint8_t>> buffers;
+    bool alive = true;
+    ~BufferPool() { alive = false; }
+  };
+
+  static BufferPool& GetPool() noexcept {
+    thread_local BufferPool pool;
+    return pool;
+  }
+
+  static std::vector<uint8_t> AcquireBuffer(std::size_t size) {
+    if (size <= 8192) {
+      auto& pool = GetPool();
+      if (pool.alive && !pool.buffers.empty()) {
+        auto buf = std::move(pool.buffers.back());
+        pool.buffers.pop_back();
+        if (buf.size() < size) {
+          buf.resize(size);
+        }
+        return buf;
+      }
+    }
+    return std::vector<uint8_t>(size);
+  }
+
+  static void ReleaseBuffer(std::vector<uint8_t>&& buf) noexcept {
+    if (buf.capacity() >= kCapacity + kReservedFront && buf.capacity() <= 8192) {
+      auto& pool = GetPool();
+      if (pool.alive && pool.buffers.size() < 64) {
+        pool.buffers.push_back(std::move(buf));
+      }
+    }
+  }
+
+public:
   // Little-endian PushFront (no byte swap on LE machines)
   template <typename T>
     requires std::is_integral_v<T>
